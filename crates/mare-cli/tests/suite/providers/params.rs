@@ -454,11 +454,27 @@ async fn unsupported_options_clamp_error_or_pass_as_is() {
         exec(&h, r#"mare.config.param_rules = { { match = "opencode-go/glm-*", on_unsupported = "as_is" } }"#).await;
         let body = send(&h, &server, "opencode-go/glm-5.3-flash").await;
         assert_eq!(body["reasoning"]["effort"], "xhigh", "{body}");
-        // ... the Anthropic adaptive route has no "$value" mapping: clamped, and noted
-        exec(&h, r#"mare.config.param_rules = { { route = "anthropic", on_unsupported = "as_is" } } LLM:set_model("anthropic/claude-sonnet-5-5", { save = false }) LLM:set_effort("max", { save = false })"#)
+        // Claude 5.5 models support native `max` effort (sent as output_config.effort = "max");
+        // Opus 5.5 always thinks (no `off` option).
+        let opus_efforts: String = eval(
+            &h,
+            r#"return table.concat(LLM:param_list(LLM:resolve("anthropic/claude-opus-5-5"))[1].list, " ")"#,
+        )
+        .await;
+        assert_eq!(opus_efforts, "low medium high xhigh max", "Opus 5.5 omits off and includes max");
+        exec(&h, r#"mare.config.param_rules = {} LLM:set_model("anthropic/claude-sonnet-5-5", { save = false }) LLM:set_effort("max", { save = false })"#)
             .await;
         let body = send(&h, &server, "anthropic/claude-sonnet-5-5").await;
-        assert_eq!(body["output_config"]["effort"], "xhigh", "max clamped to xhigh (sent as xhigh): {body}");
+        assert_eq!(body["output_config"]["effort"], "max", "Claude 5.5 sends max natively: {body}");
+        exec(&h, r#"LLM:set_model("anthropic/claude-opus-5-5", { save = false }) LLM:set_effort("max", { save = false })"#)
+            .await;
+        let body = send(&h, &server, "anthropic/claude-opus-5-5").await;
+        assert_eq!(body["output_config"]["effort"], "max", "Claude Opus 5.5 sends max natively: {body}");
+        // ... the Anthropic adaptive route has no "$value" mapping: clamped, and noted
+        exec(&h, r#"mare.config.param_rules = { { route = "anthropic", on_unsupported = "as_is" } } LLM:set_model("anthropic/claude-opus-5-5", { save = false }) LLM:set_effort("minimal", { save = false })"#)
+            .await;
+        let body = send(&h, &server, "anthropic/claude-opus-5-5").await;
+        assert_eq!(body["output_config"]["effort"], "low", "minimal clamped to low (sent as low): {body}");
         let kinds: String = eval(
             &h,
             r#"local out = {} for _, r in ipairs(LLM:params_log()) do out[#out + 1] = r.kind end return table.concat(out, " ")"#,

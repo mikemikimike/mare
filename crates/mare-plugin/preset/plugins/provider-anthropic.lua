@@ -215,7 +215,8 @@ return {
 			},
 		})
 
-		local efforts = { "off", "low", "medium", "high", "xhigh" }
+		local efforts = { "off", "low", "medium", "high", "xhigh", "max" }
+		local always_on_efforts = { "low", "medium", "high", "xhigh", "max" }
 		llm:register_provider({
 			warm_url = function()
 				return (cfg.base_url or "https://api.anthropic.com")
@@ -297,7 +298,7 @@ return {
 					reasoning = true,
 					adaptive = true,
 					-- Fable 5.2 always thinks (rejects thinking.type = "disabled"); default high.
-					efforts = { "low", "medium", "high", "xhigh", "max" },
+					efforts = always_on_efforts,
 					default_effort = "high",
 					input = { "text", "image" },
 					cost = { input = 8, output = 40, cache_read = 0.2, cache_write = 10 },
@@ -309,7 +310,7 @@ return {
 					max_output = 128000,
 					reasoning = true,
 					adaptive = true,
-					efforts = efforts,
+					efforts = always_on_efforts,
 					input = { "text", "image" },
 					cost = { input = 4, output = 20, cache_read = 0.2, cache_write = 5 },
 				},

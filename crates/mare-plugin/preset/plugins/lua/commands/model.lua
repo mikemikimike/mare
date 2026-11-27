@@ -1,9 +1,9 @@
 -- /model: implementation of the command registered by plugins/commands.lua (the entry
 -- layer); loaded on the first /model. Runs in the commands plugin's env.
 return function(ctx, args)
-	local models = ctx:get("llm"):models()
 	local filter = nil
 	if args ~= "" then
+		local models = ctx:get("llm"):models()
 		-- an exact ref or an alias switches directly; anything else opens the picker filtered
 		for _, m in ipairs(models) do
 			if m.ref == args or m.id == args then
@@ -112,8 +112,7 @@ return function(ctx, args)
 		return list, items, sel, can_use
 	end
 	local cur = ctx:get("llm"):current()
-	local items, sel, can_use
-	models, items, sel, can_use = build_picker_items(cur)
+	local models, items, sel, can_use = build_picker_items(cur)
 	local unsub
 	local _guard <close> = setmetatable({}, {
 		__close = function()
@@ -138,7 +137,7 @@ return function(ctx, args)
 				end
 				local next_models, next_items, _, next_can_use = build_picker_items(cur)
 				if sel_handle:update(next_items) then
-					models, items, can_use = next_models, next_items, next_can_use
+					models, can_use = next_models, next_can_use
 				end
 			end)
 		end,

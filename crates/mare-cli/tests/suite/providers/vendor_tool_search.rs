@@ -607,9 +607,6 @@ async fn deepseek_flash_uses_openai_responses_native_deferred_tools_and_pro_does
                     content = { { type = "text", text = "loaded alpha" } },
                     details = {
                       loaded_tools = { "alpha" },
-                      loaded_tool_defs = {
-                        { name = "alpha", description = "alpha tool", parameters = { type = "object", properties = {} } },
-                      },
                     },
                   },
                 }
@@ -651,9 +648,13 @@ async fn deepseek_flash_uses_openai_responses_native_deferred_tools_and_pro_does
             input2.iter().any(|it| it["type"] == "tool_search_call" && it["call_id"] == "call_ds_search_1"),
             "turn 2 must replay tool_search_call: {input2:?}"
         );
+        let tso = input2
+            .iter()
+            .find(|it| it["type"] == "tool_search_output" && it["call_id"] == "call_ds_search_1")
+            .unwrap_or_else(|| panic!("turn 2 must replay tool_search_output: {input2:?}"));
         assert!(
-            input2.iter().any(|it| it["type"] == "tool_search_output" && it["call_id"] == "call_ds_search_1"),
-            "turn 2 must replay tool_search_output: {input2:?}"
+            tso["tools"].as_array().unwrap().iter().any(|t| t["name"] == "alpha"),
+            "turn 2 tool_search_output.tools must contain alpha: {tso}"
         );
     })
     .await
