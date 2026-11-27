@@ -3,7 +3,7 @@
 -- budget-based thinking (older models)
 local BUDGETS = { minimal = 1024, low = 4096, medium = 10240, high = 24576, xhigh = 32768 }
 -- adaptive thinking effort (newer models)
-local ADAPTIVE = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "max" }
+local ADAPTIVE = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "max", max = "max" }
 
 return {
 	name = "provider-anthropic",
@@ -138,7 +138,7 @@ return {
 				and cfg.reasoning_display
 			or nil
 		local adaptive = { { value = "off", wire = { anthropic = {} } } }
-		for _, e in ipairs({ "minimal", "low", "medium", "high", "xhigh" }) do
+		for _, e in ipairs({ "minimal", "low", "medium", "high", "xhigh", "max" }) do
 			local wire = { ["thinking.type"] = "adaptive", ["output_config.effort"] = ADAPTIVE[e] }
 			if display then
 				wire["thinking.display"] = display
@@ -268,8 +268,8 @@ return {
 			end,
 			login_label = "API key (console.anthropic.com)",
 			default_model = "claude-sonnet-5-5",
-			default_context = 200000,
-			default_max_output = 32000,
+			default_context = 1000000,
+			default_max_output = 128000,
 			default_reasoning = true,
 			-- Anthropic: ^[a-zA-Z0-9_-]+$, at most 64 characters
 			tool_id_policy = { max = 64 },
@@ -284,54 +284,72 @@ return {
 				haiku = { family = "haiku" },
 			},
 			stream = stream,
+			-- Offline fallback seeds; live GET /v1/models is authoritative once signed in.
+			-- Source: https://platform.claude.com/docs/en/about-claude/models/overview,
+			-- /about-claude/pricing, /models/fable-5-2/whats-new-fable-5-2 (verified 2026-11-28;
+			-- cross-checked with pi-mono and oh-my-pi).
 			models = {
+				{
+					model_id = "claude-fable-5-2",
+					name = "Claude Fable 5.2",
+					context_window = 1000000,
+					max_output = 128000,
+					reasoning = true,
+					adaptive = true,
+					-- Fable 5.2 always thinks (rejects thinking.type = "disabled"); default high.
+					efforts = { "low", "medium", "high", "xhigh", "max" },
+					default_effort = "high",
+					input = { "text", "image" },
+					images = true,
+					cost = { input = 8, output = 40, cache_read = 0.2, cache_write = 10 },
+				},
 				{
 					model_id = "claude-opus-5-5",
 					name = "Claude Opus 5.5",
-					context_window = 200000,
-					max_output = 64000,
+					context_window = 1000000,
+					max_output = 128000,
 					reasoning = true,
 					adaptive = true,
 					efforts = efforts,
-					cost = { input = 5, output = 25, cache_read = 0.5, cache_write = 6.25 },
+					input = { "text", "image" },
+					images = true,
+					cost = { input = 4, output = 20, cache_read = 0.2, cache_write = 5 },
 				},
 				{
 					model_id = "claude-sonnet-5-5",
 					name = "Claude Sonnet 5.5",
-					context_window = 200000,
-					max_output = 64000,
+					context_window = 1000000,
+					max_output = 128000,
 					reasoning = true,
 					adaptive = true,
 					efforts = efforts,
-					cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 },
+					input = { "text", "image" },
+					images = true,
+					cost = { input = 2, output = 10, cache_read = 0.1, cache_write = 2.5 },
 				},
 				{
 					model_id = "claude-haiku-5-5",
+					-- Standard <=100k input tier ($0.10/$0.50); >100k prompts bill $0.50/$2.50.
 					name = "Claude Haiku 5.5",
-					context_window = 200000,
-					max_output = 64000,
+					context_window = 1000000,
+					max_output = 128000,
 					reasoning = true,
 					adaptive = true,
 					efforts = efforts,
-					cost = { input = 1, output = 5, cache_read = 0.1, cache_write = 1.25 },
-				},
-				{
-					model_id = "claude-fable-5-1",
-					name = "Claude Fable 5.1",
-					context_window = 200000,
-					max_output = 64000,
-					reasoning = true,
-					adaptive = true,
-					efforts = efforts,
-					cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 },
+					input = { "text", "image" },
+					images = true,
+					cost = { input = 0.1, output = 0.5, cache_read = 0.01, cache_write = 0.125 },
 				},
 				{
 					model_id = "claude-sonnet-4-5",
+					-- Legacy budget-thinking tier (non-adaptive).
 					name = "Claude Sonnet 4.5",
 					context_window = 200000,
 					max_output = 64000,
 					reasoning = true,
 					efforts = { "off", "minimal", "low", "medium", "high", "xhigh" },
+					input = { "text", "image" },
+					images = true,
 					cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 },
 				},
 			},
