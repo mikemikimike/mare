@@ -258,6 +258,9 @@ impl App {
         }
         self.pending_prefix = None;
         self.transcript.frame.clear();
+        if !self.transcript.is_open() {
+            self.renderer.erase();
+        }
         mare_tui::modes::set_alt_screen(true);
         let n = self.transcript_lines().len();
         self.transcript.top = Some(n.saturating_sub(self.height.saturating_sub(1)));
@@ -273,6 +276,9 @@ impl App {
         self.transcript.hint = Some("already in the scrollback, which can't be redrawn — full output here".into());
         self.transcript.cache = None;
         self.transcript.frame.clear();
+        if !self.transcript.is_open() {
+            self.renderer.erase();
+        }
         mare_tui::modes::set_alt_screen(true);
         let lines = self.transcript_lines();
         let n = lines.len();
