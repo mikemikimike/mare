@@ -149,6 +149,7 @@ async fn wire_bodies_match_the_golden_file() {
         for r in [
             "openai/gpt-6.2-sol",
             "openai/gpt-6.1-terra",
+            "openai/gpt-6-luna",
             "opencode-go/glm-5.3-flash",
             "myresp/some-model",
             "anthropic/claude-sonnet-5-5",

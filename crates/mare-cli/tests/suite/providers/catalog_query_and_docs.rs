@@ -1077,6 +1077,7 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
             local sonnet = assert(by_prov.anthropic["claude-sonnet-5-5"])
             local gpt62 = assert(by_prov.openai["gpt-6.2-sol"])
             local gpt62a = assert(by_prov.openai["gpt-6.2-astra"])
+            local luna = assert(by_prov.openai["gpt-6-luna"])
             local argon = assert(by_prov.google["gemini-4-argon"])
             local hydro = assert(by_prov.google["gemini-4-hydrogen"])
             local g38 = assert(by_prov.google["gemini-3.8-flash"])
@@ -1124,6 +1125,8 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
                 sonnet_out = sonnet.max_output,
                 sonnet_cost = sonnet.cost,
                 oai_default = oai_p.default_model,
+                luna_efforts = luna.efforts,
+                luna_default_effort = luna.default_effort,
                 gpt62_ctx = gpt62.context_window,
                 gpt62_out = gpt62.max_output,
                 gpt62_cost = gpt62.cost,
@@ -1181,7 +1184,9 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
         assert_eq!(v["sonnet_ctx"], 1_000_000, "{v}");
         assert_eq!(v["sonnet_out"], 128_000, "{v}");
         assert_eq!(v["sonnet_cost"], json!({ "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 }), "{v}");
-        assert_eq!(v["oai_default"], "gpt-6.1-terra", "{v}");
+        assert_eq!(v["oai_default"], "gpt-6-luna", "{v}");
+        assert_eq!(v["luna_efforts"], json!(["off", "low", "medium", "high", "xhigh", "max"]), "{v}");
+        assert_eq!(v["luna_default_effort"], "max", "{v}");
         assert_eq!(v["gpt62_ctx"], 922_000, "{v}");
         assert_eq!(v["gpt62_out"], 128_000, "{v}");
         assert_eq!(v["gpt62_cost"], json!({ "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 }), "{v}");

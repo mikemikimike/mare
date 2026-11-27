@@ -1170,7 +1170,7 @@ return function(D)
 				return llm:base_url("openai", cfg.base_url or "https://api.openai.com/v1")
 			end, api_key, false)(for_fetch)
 		end,
-		default_model = "gpt-6.1-terra",
+		default_model = "gpt-6-luna",
 		default_context = 400000,
 		default_max_output = 128000,
 		-- Responses call ids: [A-Za-z0-9_-], at most 64 characters
@@ -1344,7 +1344,8 @@ return function(D)
 				reasoning_summary = true,
 				verbosity = "low",
 				truncation = { mode = "tokens", limit = 10000 },
-				efforts = { "minimal", "low", "medium", "high" },
+				efforts = { "off", "low", "medium", "high", "xhigh", "max" },
+				default_effort = "max",
 				input = { "text", "image" },
 				images = true,
 				tool_update = "addition_only",
