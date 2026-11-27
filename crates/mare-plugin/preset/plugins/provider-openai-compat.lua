@@ -9,17 +9,17 @@ local PRESETS = {
 	-- authoritative and these entries provide offline fallback + curated metadata.
 	deepseek = {
 		label = "DeepSeek",
-		wire = "openai-chat",
+		wire = "openai-responses",
 		dialect = "deepseek",
 		models_dev = "deepseek",
 		base_url = "https://api.deepseek.com",
 		api_key_env = "DEEPSEEK_API_KEY",
 		needs_reasoning_placeholder = true,
-		supports_reasoning_effort = true,
 		default_model = "deepseek-flash",
-		-- Source: https://api-docs.deepseek.com/updates, /quick_start/pricing, /guides/thinking_mode
-		-- (verified 2026-11-28; deepseek-chat / deepseek-reasoner retired 2026-07-24).
+		-- Source: https://api-docs.deepseek.com/updates, /quick_start/pricing, /guides/thinking_mode,
+		-- /guides/responses_api (verified 2026-11-28; deepseek-chat / deepseek-reasoner retired 2026-07-24).
 		-- Pricing below is peak USD / 1M tokens (updated 2026-09-10; off-peak UTC hours are 50% off).
+		-- Only deepseek-flash supports Responses API native deferred tool loading (`tool_update = "addition_only"`).
 		models = {
 			{
 				model_id = "deepseek-flash",
@@ -32,6 +32,7 @@ local PRESETS = {
 				effort_map = { xhigh = "max" },
 				input = { "text", "image" },
 				images = true,
+				tool_update = "addition_only",
 				cost = { input = 0.30, output = 1.20, cache_read = 0.006 },
 			},
 			{
@@ -46,20 +47,6 @@ local PRESETS = {
 				input = { "text" },
 				images = false,
 				cost = { input = 1.32, output = 3.96, cache_read = 0.044 },
-			},
-			{
-				model_id = "deepseek-v4-flash",
-				-- Compatibility alias routing to DeepSeek-V4.1-Flash (api-docs.deepseek.com/updates).
-				name = "DeepSeek V4 Flash (alias)",
-				context_window = 1000000,
-				max_output = 384000,
-				reasoning = true,
-				efforts = { "off", "low", "high", "max" },
-				default_effort = "high",
-				effort_map = { xhigh = "max" },
-				input = { "text", "image" },
-				images = true,
-				cost = { input = 0.30, output = 1.20, cache_read = 0.006 },
 			},
 		},
 	},

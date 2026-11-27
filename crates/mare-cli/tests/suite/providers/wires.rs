@@ -1045,7 +1045,7 @@ async fn provider_request_count_matches_mock_requests_across_all_four_wires() {
             &server,
             json!({
                 "providers": {
-                    "deepseek": {
+                    "compat": {
                         "base_url": format!("{}/compat", server.base),
                         "api_key": { "cmd": ["sh", "-c", cmd_script], "refresh_interval_ms": 600000 }
                     }
@@ -1070,11 +1070,11 @@ C.cordis:on("provider/request", function(w, next)
 end)
 local msgs = { { role = "user", content = { { type = "text", text = "hi" } } } }
 local r1 = LLM:stream({ model = LLM:resolve("openai/gpt-6.1-terra"), messages = msgs, no_fallback = true }, function() end)
-local r2 = LLM:stream({ model = LLM:resolve("deepseek/deepseek-chat"), messages = msgs, no_fallback = true }, function() end)
+local r2 = LLM:stream({ model = LLM:resolve("compat/chat-model"), messages = msgs, no_fallback = true }, function() end)
 local r3 = LLM:stream({ model = LLM:resolve("anthropic/claude-opus-5-5"), messages = msgs, no_fallback = true }, function() end)
 local r4 = LLM:stream({ model = LLM:resolve("google/gemini-2.5-pro"), messages = msgs, no_fallback = true }, function() end)
 assert(r1.stop_reason ~= "error" and r2.stop_reason ~= "error" and r3.stop_reason ~= "error" and r4.stop_reason ~= "error")
-return string.format("%d,%d,%d,%d", counts.openai or 0, counts.deepseek or 0, counts.anthropic or 0, counts.google or 0)
+return string.format("%d,%d,%d,%d", counts.openai or 0, counts.compat or 0, counts.anthropic or 0, counts.google or 0)
 "#,
         )
         .await;

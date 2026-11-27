@@ -117,7 +117,7 @@ mare.provider("lit-vendor", {{
     assert_eq!(ds["state"], "registered", "{ds}");
     assert_eq!(ds["origin"], "plugin", "{ds}");
     assert_eq!(ds["plugin"], "provider-openai-compat", "{ds}");
-    assert_eq!(ds["wire"], "openai-chat", "{ds}");
+    assert_eq!(ds["wire"], "openai-responses", "{ds}");
 
     let lit = row_of(rpc_rows, "lit-vendor");
     assert_eq!(lit["state"], "registered", "{lit}");
@@ -752,12 +752,10 @@ async fn effective_config_drops_deleted_fields_and_endpoint_reads_live_headers_d
         let server = MockServer::start().await;
         let base = &server.base;
         let chat_sse = compat_events(&[compat_text("ok"), compat_stop()]);
-        for path in [
-            "/ds-v1/chat/completions",
-            "/ds-v2/chat/completions",
-            "/cust-v1/chat/completions",
-            "/cust-v2/chat/completions",
-        ] {
+        for path in ["/ds-v1/responses", "/ds-v2/responses"] {
+            server.route(path, vec![Resp::sse(responses_text("ok"))]);
+        }
+        for path in ["/cust-v1/chat/completions", "/cust-v2/chat/completions"] {
             server.route(path, vec![Resp::sse(chat_sse.clone())]);
         }
 
@@ -806,7 +804,7 @@ async fn effective_config_drops_deleted_fields_and_endpoint_reads_live_headers_d
                     assert(msg.stop_reason ~= "error", ref .. ": " .. tostring(msg.error))
                 end
 
-                call_once("deepseek/deepseek-chat")
+                call_once("deepseek/deepseek-flash")
                 call_once("cust/neutral-m")
 
                 mare.config.providers.deepseek.headers = nil
@@ -815,7 +813,7 @@ async fn effective_config_drops_deleted_fields_and_endpoint_reads_live_headers_d
                 mare.config.providers.cust.dialect = nil
                 mare.config.providers.cust.base_url = base .. "/cust-v2"
 
-                call_once("deepseek/deepseek-chat")
+                call_once("deepseek/deepseek-flash")
                 call_once("cust/neutral-m")
 
                 return LLM:provider_config("deepseek").headers ~= nil,
@@ -838,9 +836,9 @@ async fn effective_config_drops_deleted_fields_and_endpoint_reads_live_headers_d
             reqs.iter().find(|r| r.path == p).unwrap_or_else(|| panic!("missing request for {p}"))
         };
 
-        assert_eq!(req_for("/ds-v1/chat/completions").header("x-temp"), Some("initial"));
+        assert_eq!(req_for("/ds-v1/responses").header("x-temp"), Some("initial"));
         assert_eq!(
-            req_for("/ds-v2/chat/completions").header("x-temp"),
+            req_for("/ds-v2/responses").header("x-temp"),
             None,
             "endpoint must stop sending deleted overlay header on subsequent requests"
         );
@@ -964,6 +962,7 @@ async fn reasoning_placeholder_precedence_user_model_provider_models_dev_preset_
                 },
                 "providers": {
                     "deepseek": {
+                        "wire": "openai-chat",
                         "base_url": format!("{base}/ds"),
                         "api_key": "k-ds",
                         "needs_reasoning_placeholder": false
@@ -1068,7 +1067,6 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
 
             local flash = assert(by_prov.deepseek["deepseek-flash"])
             local pro = assert(by_prov.deepseek["deepseek-v4-pro"])
-            local alias = assert(by_prov.deepseek["deepseek-v4-flash"])
             local k31 = assert(by_prov.kimi["kimi-k3.1-pro"])
             local k3 = assert(by_prov.kimi["kimi-k3"])
             local kc31 = assert(by_prov["kimi-code"]["k3.1-pro"])
@@ -1086,20 +1084,23 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
 
             return mare.json.encode({
                 ds_default = ds_p.default_model,
-                ds_has_legacy = by_prov.deepseek["deepseek-chat"] ~= nil or by_prov.deepseek["deepseek-reasoner"] ~= nil,
+                ds_wire = ds_p.wire,
+                ds_has_legacy = by_prov.deepseek["deepseek-chat"] ~= nil
+                    or by_prov.deepseek["deepseek-reasoner"] ~= nil
+                    or by_prov.deepseek["deepseek-v4-flash"] ~= nil,
                 flash_ctx = flash.context_window,
                 flash_out = flash.max_output,
                 flash_images = flash.images,
                 flash_efforts = flash.efforts,
                 flash_default_effort = flash.default_effort,
                 flash_clamped_xhigh = LLM:clamp_effort(flash, "xhigh"),
+                flash_tool_update = flash.tool_update,
                 flash_cost = flash.cost,
                 pro_ctx = pro.context_window,
                 pro_out = pro.max_output,
                 pro_images = pro.images,
+                pro_tool_update = pro.tool_update or mare.json.null,
                 pro_cost = pro.cost,
-                alias_ctx = alias.context_window,
-                alias_images = alias.images,
                 kimi_default = kimi_p.default_model,
                 kimi_has_k2 = by_prov.kimi["kimi-k2-0905-preview"] ~= nil or by_prov.kimi["kimi-k2-thinking"] ~= nil,
                 k31_ctx = k31.context_window,
@@ -1143,6 +1144,7 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
         .await;
         let v: Value = serde_json::from_str(&info_json).unwrap();
         assert_eq!(v["ds_default"], "deepseek-flash", "{v}");
+        assert_eq!(v["ds_wire"], "openai-responses", "{v}");
         assert_eq!(v["ds_has_legacy"], false, "{v}");
         assert_eq!(v["flash_ctx"], 1_000_000, "{v}");
         assert_eq!(v["flash_out"], 384_000, "{v}");
@@ -1150,13 +1152,13 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
         assert_eq!(v["flash_efforts"], json!(["off", "low", "high", "max"]), "{v}");
         assert_eq!(v["flash_default_effort"], "high", "{v}");
         assert_eq!(v["flash_clamped_xhigh"], "max", "{v}");
+        assert_eq!(v["flash_tool_update"], "addition_only", "{v}");
         assert_eq!(v["flash_cost"], json!({ "input": 0.30, "output": 1.20, "cache_read": 0.006 }), "{v}");
         assert_eq!(v["pro_ctx"], 1_000_000, "{v}");
         assert_eq!(v["pro_out"], 384_000, "{v}");
         assert_eq!(v["pro_images"], false, "{v}");
+        assert_eq!(v["pro_tool_update"], Value::Null, "{v}");
         assert_eq!(v["pro_cost"], json!({ "input": 1.32, "output": 3.96, "cache_read": 0.044 }), "{v}");
-        assert_eq!(v["alias_ctx"], 1_000_000, "{v}");
-        assert_eq!(v["alias_images"], true, "{v}");
         assert_eq!(v["kimi_default"], "kimi-k3.1-pro", "{v}");
         assert_eq!(v["kimi_has_k2"], false, "{v}");
         assert_eq!(v["k31_ctx"], 1_048_576, "{v}");
@@ -1179,7 +1181,7 @@ async fn all_builtin_provider_presets_expose_current_models_and_metadata() {
         assert_eq!(v["sonnet_ctx"], 1_000_000, "{v}");
         assert_eq!(v["sonnet_out"], 128_000, "{v}");
         assert_eq!(v["sonnet_cost"], json!({ "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 }), "{v}");
-        assert_eq!(v["oai_default"], "gpt-6.2-sol", "{v}");
+        assert_eq!(v["oai_default"], "gpt-6.1-terra", "{v}");
         assert_eq!(v["gpt62_ctx"], 922_000, "{v}");
         assert_eq!(v["gpt62_out"], 128_000, "{v}");
         assert_eq!(v["gpt62_cost"], json!({ "input": 2, "output": 10, "cache_read": 0.1, "cache_write": 2.5 }), "{v}");

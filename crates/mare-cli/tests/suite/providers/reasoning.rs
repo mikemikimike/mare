@@ -34,7 +34,7 @@ async fn usage_reports_cache_writes_reasoning_and_never_negative_input() {
         let h = provider_host(&mut env, &server, json!({})).await;
         let usage = |m: &Value, k: &str| m["usage"][k].as_i64();
 
-        let m = ask(&h, "deepseek/deepseek-chat").await;
+        let m = ask(&h, "compat/chat-model").await;
         assert_eq!(
             [
                 usage(&m, "input"),
@@ -46,9 +46,9 @@ async fn usage_reports_cache_writes_reasoning_and_never_negative_input() {
             [Some(70), Some(20), Some(10), Some(30), Some(50)],
             "{m}"
         );
-        let m = ask(&h, "deepseek/deepseek-chat").await;
+        let m = ask(&h, "compat/chat-model").await;
         assert_eq!([usage(&m, "input"), usage(&m, "cache_read")], [Some(60), Some(40)], "Kimi cached_tokens: {m}");
-        let m = ask(&h, "deepseek/deepseek-chat").await;
+        let m = ask(&h, "compat/chat-model").await;
         assert_eq!(usage(&m, "input"), Some(0), "clamped: {m}");
 
         let m = ask(&h, "anthropic/claude-sonnet-5-5").await;
@@ -202,6 +202,7 @@ async fn openrouter_reported_cost_overrides_catalog_estimate() {
             &mut env,
             &server,
             json!({ "providers": {
+                "deepseek": { "wire": "openai-chat" },
                 "openrouter": { "base_url": format!("{}/openrouter", server.base) }
             } }),
         )
@@ -583,8 +584,9 @@ async fn compat_replays_reasoning_content_of_a_tool_call_turn() {
                 Resp::sse(compat_events(&[compat_text("done"), compat_stop()])),
             ],
         );
-        let h = provider_host(&mut env, &server, json!({})).await;
-        h.lua().load(ROUND_TRIP).into_function().unwrap().call_async::<()>("deepseek/deepseek-reasoner").await.unwrap();
+        let h =
+            provider_host(&mut env, &server, json!({ "providers": { "deepseek": { "wire": "openai-chat" } } })).await;
+        h.lua().load(ROUND_TRIP).into_function().unwrap().call_async::<()>("deepseek/deepseek-flash").await.unwrap();
         let reqs = server.requests();
         assert_eq!(reqs.len(), 2);
         let msgs = reqs[1].json()["messages"].as_array().unwrap().clone();

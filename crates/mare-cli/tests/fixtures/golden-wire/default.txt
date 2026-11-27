@@ -31,8 +31,8 @@ POST /google/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse
 {"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"generationConfig":{"maxOutputTokens":65536,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":8192}},"systemInstruction":{"parts":[{"text":"S"}]}}
 
 # deepseek/deepseek-flash default
-POST /compat/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-flash","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+POST /compat/responses
+{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user"}],"instructions":"S","max_output_tokens":384000,"model":"deepseek-flash","parallel_tool_calls":true,"prompt_cache_key":"sess-golden","reasoning":{"effort":"high"},"store":false,"stream":true,"tool_choice":"auto"}
 
 # openrouter/anthropic/claude-sonnet-5.5 default
 POST /openrouter/chat/completions
@@ -42,13 +42,9 @@ POST /openrouter/chat/completions
 POST /localre/chat/completions
 {"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"qwen3","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
 
-# deepseek/deepseek-chat default
-POST /compat/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-chat","stream":true,"stream_options":{"include_usage":true}}
-
-# openrouter/deepseek/deepseek-chat default
-POST /openrouter/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek/deepseek-chat","stream":true,"stream_options":{"include_usage":true}}
+# localre/qwen3-plain default
+POST /localre/chat/completions
+{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"qwen3-plain","stream":true,"stream_options":{"include_usage":true}}
 
 # openai/gpt-6.1-terra request off
 POST /openai/responses
@@ -79,8 +75,8 @@ POST /google/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse
 {"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"generationConfig":{"maxOutputTokens":65536,"thinkingConfig":{"thinkingBudget":0}},"systemInstruction":{"parts":[{"text":"S"}]}}
 
 # deepseek/deepseek-flash request off
-POST /compat/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-flash","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+POST /compat/responses
+{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user"}],"instructions":"S","max_output_tokens":384000,"model":"deepseek-flash","parallel_tool_calls":true,"prompt_cache_key":"sess-golden","reasoning":{"effort":"none"},"store":false,"stream":true,"tool_choice":"auto"}
 
 # openrouter/anthropic/claude-sonnet-5.5 request off
 POST /openrouter/chat/completions
@@ -110,9 +106,9 @@ POST /openrouter/chat/completions
 POST /localre/chat/completions
 {"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"qwen3","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
 
-# deepseek/deepseek-chat request high
-POST /compat/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-chat","stream":true,"stream_options":{"include_usage":true}}
+# localre/qwen3-plain request high
+POST /localre/chat/completions
+{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"qwen3-plain","stream":true,"stream_options":{"include_usage":true}}
 
 # openai/gpt-6-luna session max
 POST /openai/responses
@@ -123,8 +119,8 @@ POST /google/models/gemini-4-argon:streamGenerateContent?alt=sse
 {"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"generationConfig":{"maxOutputTokens":65536,"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"high"}},"systemInstruction":{"parts":[{"text":"S"}]}}
 
 # deepseek/deepseek-flash session xhigh
-POST /compat/chat/completions
-{"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-flash","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+POST /compat/responses
+{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user"}],"instructions":"S","max_output_tokens":384000,"model":"deepseek-flash","parallel_tool_calls":true,"prompt_cache_key":"sess-golden","reasoning":{"effort":"max"},"store":false,"stream":true,"tool_choice":"auto"}
 
 # opencode-go/deepseek-v4.1-flash session xhigh
 POST /og/responses
@@ -155,8 +151,8 @@ POST /google/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse
 {"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"generationConfig":{"maxOutputTokens":1000,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":24576}},"systemInstruction":{"parts":[{"text":"S"}]}}
 
 # deepseek/deepseek-flash request high 1000
-POST /compat/chat/completions
-{"max_tokens":1000,"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"deepseek-flash","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+POST /compat/responses
+{"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user"}],"instructions":"S","max_output_tokens":1000,"model":"deepseek-flash","parallel_tool_calls":true,"prompt_cache_key":"sess-golden","reasoning":{"effort":"high"},"store":false,"stream":true,"tool_choice":"auto"}
 
 # openai/gpt-6.1-terra compact
 POST /openai/responses/compact

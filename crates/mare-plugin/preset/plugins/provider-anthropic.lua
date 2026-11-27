@@ -268,8 +268,8 @@ return {
 			end,
 			login_label = "API key (console.anthropic.com)",
 			default_model = "claude-sonnet-5-5",
-			default_context = 1000000,
-			default_max_output = 128000,
+			default_context = 200000,
+			default_max_output = 32000,
 			default_reasoning = true,
 			-- Anthropic: ^[a-zA-Z0-9_-]+$, at most 64 characters
 			tool_id_policy = { max = 64 },

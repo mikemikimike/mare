@@ -110,13 +110,13 @@ return function(D)
 	local catalog_dir = mare.paths.state .. "/models-cache"
 	local MAX_CACHED_SCOPES = 4
 	local static_models = {}
+	local static_pruneable = {}
 	local refresh_gen = {}
 	local active_scopes = {}
 	local pending_catalog = {}
 	local scheduled_catalog = {}
 	local hydrated_gen = {}
 	local catalog_locks = {}
-	local in_flight = {}
 
 	local function has_catalog(p)
 		return p ~= nil and (type(p.catalog) == "function" or type(p.list_models) == "function")
@@ -355,7 +355,7 @@ return function(D)
 	-- when a provider list is refreshed (background), never on the startup path
 	local mdev_path = catalog_dir .. "/models.dev.json"
 	local mdev_mem
-	local function models_dev(force)
+	local function models_dev(force, timeout_ms)
 		if cfg.models_dev == false then
 			return nil
 		end
@@ -375,7 +375,8 @@ return function(D)
 			and (force or age >= (cfg.catalog_refresh_ms or 0))
 			and not (mare.debug_build and default_url)
 		then
-			local ok, r = pcall(mare.http.request, { method = "GET", url = cfg.models_dev_url, timeout_ms = 15000 })
+			local ok, r =
+				pcall(mare.http.request, { method = "GET", url = cfg.models_dev_url, timeout_ms = timeout_ms or 15000 })
 			local j = ok and r.ok and r:json()
 			if type(j) == "table" then
 				local trimmed = {}
@@ -612,7 +613,7 @@ return function(D)
 						model_sources[ref] = nil
 						removed = removed + 1
 					elseif static_models[ref] then
-						if has_live and not overrides[ref] then
+						if has_live and static_pruneable[ref] and not overrides[ref] then
 							models[ref] = nil
 							model_sources[ref] = nil
 							removed = removed + 1
@@ -947,18 +948,12 @@ return function(D)
 			return 0
 		end
 		local scope = catalog_scope(p)
-		local gen = (refresh_gen[name] or 0) + 1
-		refresh_gen[name] = gen
-		local flight = { gen = gen, scope = scope }
-		in_flight[name] = flight
-		local _flight_guard <close> = setmetatable({}, {
-			__close = function()
-				if in_flight[name] == flight then
-					in_flight[name] = nil
-				end
-			end,
-		})
-		local list, snapshot = fetch_catalog(p, opts)
+		local gen = refresh_gen[name] or 0
+		local deadline = opts and tonumber(opts.timeout_ms) and (mare.task.now() + tonumber(opts.timeout_ms)) or nil
+		local function remaining_ms()
+			return deadline and math.max(1, math.floor(deadline - mare.task.now())) or nil
+		end
+		local list, snapshot = fetch_catalog(p, deadline and { timeout_ms = remaining_ms() } or opts)
 		if type(list) ~= "table" or not is_array(list) then
 			return 0
 		end
@@ -974,7 +969,7 @@ return function(D)
 		if not scope or not same_refresh_state(name, p, gen, scope) then
 			return 0
 		end
-		local md = (opts and opts._models_dev) or models_dev(opts and opts.force)
+		local md = (opts and opts._models_dev) or models_dev(opts and opts.force and not deadline, remaining_ms())
 		if not same_refresh_state(name, p, gen, scope) then
 			return 0
 		end
@@ -1042,22 +1037,8 @@ return function(D)
 			or (opts.on_open and cfg.catalog_open_refresh_ms)
 			or cfg.catalog_refresh_ms
 			or 0
-		local pending_name = type(opts.name) == "string" and opts.force and opts.name or nil
-		local pending_marker = pending_name and { pending = true } or nil
-		if pending_name and not in_flight[pending_name] then
-			in_flight[pending_name] = pending_marker
-		else
-			pending_marker = nil
-		end
-		local _pending_guard <close> = setmetatable({}, {
-			__close = function()
-				if pending_marker and in_flight[pending_name] == pending_marker then
-					in_flight[pending_name] = nil
-				end
-			end,
-		})
 		local forced_mdev
-		if opts.force then
+		if opts.force and not opts.timeout_ms then
 			local ok_md, md_val = pcall(models_dev, true) -- once for all providers
 			if ok_md then
 				forced_mdev = md_val
@@ -1065,23 +1046,11 @@ return function(D)
 		end
 		for name, p in pairs(providers) do
 			local match = has_catalog(p) and (not opts.name or opts.name == name)
-			local skip_in_flight = match and not opts.force and in_flight[name] ~= nil
-			local scope = (match and not skip_in_flight) and catalog_scope(p) or nil
-			if match and not skip_in_flight and active_scopes[name] ~= scope then
+			local scope = match and catalog_scope(p) or nil
+			if match and active_scopes[name] ~= scope then
 				invalidate(name)
 			end
-			local wanted = match
-				and not skip_in_flight
-				and (not opts.configured or not p.is_configured or p.is_configured())
-			local active_flight = in_flight[name]
-			if
-				wanted
-				and not opts.force
-				and active_flight
-				and (active_flight.pending or active_flight.scope == scope)
-			then
-				wanted = false
-			end
+			local wanted = match and (not opts.configured or not p.is_configured or p.is_configured())
 			local age = math.huge
 			if wanted and not opts.force then
 				local c = read_catalog(name, scope)
@@ -1220,32 +1189,27 @@ return function(D)
 		read_catalog = read_catalog,
 		add_listed = add_listed,
 		catalog_scope = catalog_scope,
-		refresh_gen = function(name)
-			return refresh_gen[name] or 0
-		end,
-		is_in_flight = function(name)
-			return in_flight[name] ~= nil
-		end,
 		mark_pending = function(name)
 			pending_catalog[name] = true
 			scheduled_catalog[name] = nil
 		end,
 		ensure_loaded = ensure_loaded,
 		schedule_hydrate = schedule_hydrate,
-		register_static = function(ref, m)
+		register_static = function(ref, m, pruneable)
 			local copy = clone_model(m)
 			static_models[ref] = copy
+			static_pruneable[ref] = pruneable == true or nil
 			init_sources(ref, copy, "static", providers[m.provider])
 		end,
 		clear_provider = function(name)
 			pending_catalog[name] = nil
 			scheduled_catalog[name] = nil
-			in_flight[name] = nil
 			refresh_gen[name] = (refresh_gen[name] or 0) + 1
 			active_scopes[name] = nil
 			for ref, m in pairs(static_models) do
 				if m.provider == name then
 					static_models[ref] = nil
+					static_pruneable[ref] = nil
 				end
 			end
 			for ref in pairs(model_sources) do

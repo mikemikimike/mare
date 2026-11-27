@@ -45,10 +45,11 @@ async fn golden_host(env: &mut TestEnv, server: &MockServer, extra: Value) -> Ar
     server.route("/openai", ok_responses());
     server.route("/og", ok_responses());
     server.route("/myresp", ok_responses());
+    server.route("/compat", ok_responses());
     server.route("/anthropic", vec![Resp::sse(fixture("anthropic-text.sse"))]);
     server.route("/google", vec![Resp::sse(fixture("google.sse"))]);
     let compat = Resp::sse(compat_events(&[compat_text("ok"), compat_stop()]));
-    for p in ["/compat", "/openrouter", "/localre"] {
+    for p in ["/openrouter", "/localre"] {
         server.route(p, vec![compat.clone()]);
     }
     let config = json!({
@@ -56,7 +57,10 @@ async fn golden_host(env: &mut TestEnv, server: &MockServer, extra: Value) -> Ar
             "myresp": { "wire_api": "responses", "base_url": format!("{base}/myresp"), "api_key_env": "MYRESP_KEY" },
             "openrouter": { "base_url": format!("{base}/openrouter") },
             "localre": { "base_url": format!("{base}/localre"), "no_key": true, "effort_param": "reasoning_effort",
-                "models": [{ "model_id": "qwen3", "context_window": 32000, "max_output": 8000, "reasoning": true }] },
+                "models": [
+                    { "model_id": "qwen3", "context_window": 32000, "max_output": 8000, "reasoning": true },
+                    { "model_id": "qwen3-plain", "context_window": 32000, "max_output": 8000 },
+                ] },
         },
         "plugins": {
             "llm": { "retries": 0 },
@@ -141,7 +145,7 @@ async fn wire_bodies_match_the_golden_file() {
         let server = MockServer::start().await;
         let h = golden_host(&mut env, &server, Value::Null).await;
         let mut cases = vec![];
-        // One default case per wire-mapping style (plus the two non-reasoning models).
+        // One default case per wire-mapping style (plus a non-reasoning model).
         for r in [
             "openai/gpt-6.2-sol",
             "openai/gpt-6.1-terra",
@@ -154,8 +158,7 @@ async fn wire_bodies_match_the_golden_file() {
             "deepseek/deepseek-flash",
             "openrouter/anthropic/claude-sonnet-5.5",
             "localre/qwen3",
-            "deepseek/deepseek-chat",
-            "openrouter/deepseek/deepseek-chat",
+            "localre/qwen3-plain",
         ] {
             cases.push(case(r, "default", None, None));
         }
@@ -181,7 +184,7 @@ async fn wire_bodies_match_the_golden_file() {
             "google/gemini-4-argon",
             "openrouter/anthropic/claude-sonnet-5.5",
             "localre/qwen3",
-            "deepseek/deepseek-chat",
+            "localre/qwen3-plain",
         ] {
             cases.push(case(r, "request", Some("high"), None));
         }

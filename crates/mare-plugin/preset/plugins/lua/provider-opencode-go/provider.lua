@@ -300,7 +300,6 @@ return function(D)
 				model_id = "gpt-6-luna",
 				name = "GPT-6 Luna",
 				context_window = 922000,
-				context_window_measured = true,
 				max_output = 128000,
 				reasoning = true,
 				efforts = { "off", "low", "medium", "high", "xhigh", "max" },

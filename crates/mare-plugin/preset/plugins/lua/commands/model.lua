@@ -132,9 +132,6 @@ return function(ctx, args)
 		-- Ctrl+S: switch for this session only (state.json's default stays)
 		keys = { { key = "tab", label = "parameters" }, { key = "ctrl+s", label = "this session only" } },
 		on_open = function(sel_handle)
-			if not ctx.on then
-				return
-			end
 			unsub = ctx:on("llm/providers-changed", function()
 				if not sel_handle:is_open() then
 					return

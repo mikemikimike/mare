@@ -97,10 +97,11 @@ return function(D)
 
 	local function populate_provider(pname, entry)
 		providers[pname] = entry
+		local pruneable = entry._builtin_seeds ~= false
 		for _, m in ipairs(entry.models or {}) do
 			m.provider = pname
 			m.ref = pname .. "/" .. m.id
-			D.catalog.register_static(m.ref, m)
+			D.catalog.register_static(m.ref, m, pruneable)
 			models[m.ref] = apply_overrides(m)
 		end
 		-- user-defined models for this provider: [models."provider/id"]
@@ -162,6 +163,7 @@ return function(D)
 			entry.models = normalized_models
 		end
 		if is_rpc then
+			entry._builtin_seeds = false
 			entry.is_configured = function()
 				return true
 			end

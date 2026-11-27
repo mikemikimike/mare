@@ -1315,9 +1315,11 @@ async fn live_models_endpoint_is_authoritative_over_static_seeds_with_offline_fa
             vec![
                 Resp::status(500, r#"{"error":"offline"}"#),
                 Resp::status(200, r#"{"object":"list","data":[{"id":"deepseek-flash"},{"id":"deepseek-v5-live"}]}"#),
+                Resp::status(200, r#"{"object":"list","data":[]}"#),
                 Resp::status(200, r#"{"object":"list","data":[{"id":"deepseek-v5-only"}]}"#),
             ],
         );
+        server.route("/myproxy/models", vec![Resp::status(200, r#"{"object":"list","data":[{"id":"server-only"}]}"#)]);
         let h = env
             .host()
             .no_session()
@@ -1326,6 +1328,19 @@ async fn live_models_endpoint_is_authoritative_over_static_seeds_with_offline_fa
                 "providers": {
                     "deepseek": {
                         "base_url": format!("{}/compat", server.base),
+                    },
+                    "myproxy": {
+                        "base_url": format!("{}/myproxy", server.base),
+                        "api_key": "sk-myproxy-1",
+                        "models": [{
+                            "model_id": "custom-pinned",
+                            "name": "Custom Pinned",
+                            "context_window": 64000,
+                            "max_output": 8192,
+                            "reasoning": true,
+                            "efforts": ["low", "high"],
+                            "cost": { "input": 1, "output": 2 }
+                        }]
                     }
                 },
                 "plugins": {
@@ -1340,46 +1355,61 @@ async fn live_models_endpoint_is_authoritative_over_static_seeds_with_offline_fa
         let out_json: String = eval(
             &h,
             r#"
-            local function ds_ids()
+            local function ids_of(prov)
                 local ids = {}
                 for _, m in ipairs(LLM:models()) do
-                    if m.provider == "deepseek" then ids[#ids + 1] = m.id end
+                    if m.provider == prov then ids[#ids + 1] = m.id end
                 end
                 table.sort(ids)
                 return ids
             end
 
-            -- 1. Offline / HTTP 500: static seeds remain as offline fallback.
+            -- 1. Offline / HTTP 500: built-in seeds remain as offline fallback.
             mare.fs.write(mare.paths.auth, mare.json.encode({ version = 1,
                 deepseek = { type = "api_key", key = "sk-ds-test-1" }
             }), { mode = 384 })
             LLM:refresh_catalog({ name = "deepseek", force = true })
-            local offline_ids = ds_ids()
+            local offline_ids = ids_of("deepseek")
 
-            -- 2. Live GET /models succeeds: live list is authoritative; omitted seeds are pruned
-            -- while matching static entries retain curated metadata.
+            -- 2. Live GET /models succeeds: live list is authoritative; omitted built-in seeds are
+            -- pruned while matching static entries retain curated metadata.
             LLM:refresh_catalog({ name = "deepseek", force = true })
-            local live_ids = ds_ids()
+            local live_ids = ids_of("deepseek")
             local flash = assert(LLM:resolve("deepseek/deepseek-flash"))
 
-            -- 3. Live GET /models omits static default_model: LLM:current() picks a live model.
+            -- 3. Empty 200 GET /models restores built-in seeds as offline fallback.
+            LLM:refresh_catalog({ name = "deepseek", force = true })
+            local empty_ids = ids_of("deepseek")
+
+            -- 4. Live GET /models omits static default_model: LLM:current() picks a live model.
             mare.config.model = nil
             LLM:refresh_catalog({ name = "deepseek", force = true })
-            local only_ids = ds_ids()
+            local only_ids = ids_of("deepseek")
             local cur = LLM:current()
 
-            -- 4. Logout clears live entries and restores static seeds as offline fallback.
+            -- 5. Logout clears live entries and restores built-in seeds as offline fallback.
             LLM:logout("deepseek")
-            local after_logout_ids = ds_ids()
+            local after_logout_ids = ids_of("deepseek")
+
+            -- 6. User-declared `providers.<name>.models` entries are NEVER pruned by live /models.
+            LLM:refresh_catalog({ name = "myproxy", force = true })
+            local proxy_ids = ids_of("myproxy")
+            local pinned = assert(LLM:resolve("myproxy/custom-pinned"))
 
             return mare.json.encode({
                 offline_ids = offline_ids,
                 live_ids = live_ids,
+                empty_ids = empty_ids,
                 flash_name = flash.name,
                 flash_ctx = flash.context_window,
                 only_ids = only_ids,
                 current_ref = cur and cur.ref or nil,
                 after_logout_ids = after_logout_ids,
+                proxy_ids = proxy_ids,
+                pinned_ctx = pinned.context_window,
+                pinned_out = pinned.max_output,
+                pinned_efforts = pinned.efforts,
+                pinned_cost = pinned.cost,
             })
             "#,
         )
@@ -1387,13 +1417,18 @@ async fn live_models_endpoint_is_authoritative_over_static_seeds_with_offline_fa
         let v: Value = serde_json::from_str(&out_json).unwrap();
         assert_eq!(
             v["offline_ids"],
-            json!(["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]),
-            "offline refresh must keep static seeds: {v}"
+            json!(["deepseek-flash", "deepseek-v4-pro"]),
+            "offline refresh must keep built-in seeds: {v}"
         );
         assert_eq!(
             v["live_ids"],
             json!(["deepseek-flash", "deepseek-v5-live"]),
-            "live GET /models must prune omitted static seeds: {v}"
+            "live GET /models must prune omitted built-in seeds: {v}"
+        );
+        assert_eq!(
+            v["empty_ids"],
+            json!(["deepseek-flash", "deepseek-v4-pro"]),
+            "empty 200 GET /models must restore built-in seeds as fallback: {v}"
         );
         assert_eq!(v["flash_name"], "DeepSeek V4.1 Flash", "curated static metadata must merge: {v}");
         assert_eq!(v["flash_ctx"], 1_000_000, "{v}");
@@ -1404,9 +1439,18 @@ async fn live_models_endpoint_is_authoritative_over_static_seeds_with_offline_fa
         );
         assert_eq!(
             v["after_logout_ids"],
-            json!(["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]),
-            "logout must restore static seeds as offline fallback: {v}"
+            json!(["deepseek-flash", "deepseek-v4-pro"]),
+            "logout must restore built-in seeds as offline fallback: {v}"
         );
+        assert_eq!(
+            v["proxy_ids"],
+            json!(["custom-pinned", "server-only"]),
+            "user providers.<name>.models must not be pruned by live GET /models: {v}"
+        );
+        assert_eq!(v["pinned_ctx"], 64_000, "{v}");
+        assert_eq!(v["pinned_out"], 8192, "{v}");
+        assert_eq!(v["pinned_efforts"], json!(["low", "high"]), "{v}");
+        assert_eq!(v["pinned_cost"], json!({ "input": 1, "output": 2 }), "{v}");
 
         h.shutdown().await;
     })

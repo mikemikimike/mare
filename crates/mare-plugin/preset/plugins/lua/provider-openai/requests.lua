@@ -43,7 +43,12 @@ return function(D)
 				require("mare_lib").decode_models_envelope(raw, "data", "id", ("%s GET /models"):format(name))
 			local out = {}
 			for _, m in ipairs(lossless_data) do
-				out[#out + 1] = { id = m.id, name = type(m.name) == "string" and m.name or nil }
+				out[#out + 1] = {
+					id = m.id,
+					name = type(m.name) == "string" and m.name or nil,
+					context_window = tonumber(m.context_length or m.context_window),
+					max_output = tonumber(m.max_output_tokens or m.max_completion_tokens),
+				}
 			end
 			return out
 		end
@@ -1165,8 +1170,8 @@ return function(D)
 				return llm:base_url("openai", cfg.base_url or "https://api.openai.com/v1")
 			end, api_key, false)(for_fetch)
 		end,
-		default_model = "gpt-6.2-sol",
-		default_context = 922000,
+		default_model = "gpt-6.1-terra",
+		default_context = 400000,
 		default_max_output = 128000,
 		-- Responses call ids: [A-Za-z0-9_-], at most 64 characters
 		tool_id_policy = { max = 64 },
@@ -1268,7 +1273,6 @@ return function(D)
 				model_id = "gpt-6.2-sol",
 				name = "GPT-6.2 Sol",
 				context_window = 922000,
-				context_window_measured = true,
 				max_output = 128000,
 				reasoning = true,
 				reasoning_summary = true,
@@ -1284,7 +1288,6 @@ return function(D)
 				model_id = "gpt-6.2-astra",
 				name = "GPT-6.2 Astra",
 				context_window = 922000,
-				context_window_measured = true,
 				max_output = 128000,
 				reasoning = true,
 				reasoning_summary = true,

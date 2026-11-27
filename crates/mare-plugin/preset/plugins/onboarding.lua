@@ -79,9 +79,7 @@ return {
 			end
 			-- Fetch live GET /models before opening the default-model picker so providers that
 			-- expose a model list show current models; falls back to offline seeds on failure/timeout.
-			if ctx.llm.refresh_catalog then
-				pcall(ctx.llm.refresh_catalog, ctx.llm, { name = p.name, force = true, timeout_ms = 5000 })
-			end
+			pcall(ctx.llm.refresh_catalog, ctx.llm, { name = p.name, force = true, timeout_ms = 5000 })
 			local models = {}
 			for _, m in ipairs(ctx.llm:models()) do
 				if m.provider == p.name then

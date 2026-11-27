@@ -201,24 +201,6 @@ local function new_directory(D)
 			return false
 		end
 
-		-- When a config overlay switches a preset/plugin entry to a different wire, drop
-		-- provider_fields inherited from the base wire that do not belong to the target wire
-		-- (unless explicitly set in the overlay), so e.g. switching `deepseek` to `responses`
-		-- does not report `openai-chat`-only fields as unknown.
-		if rec.origin ~= "config" and type(overlay) == "table" and (overlay.wire ~= nil or overlay.wire_api ~= nil) then
-			local base_wire = validate.resolve_wire(pname, rec.raw)
-			local base_wire_obj = base_wire and base_wire ~= wire_name and D.routes.get_wire(base_wire) or nil
-			local base_fields = base_wire_obj and base_wire_obj.spec and base_wire_obj.spec.provider_fields or nil
-			local target_fields = wire_obj.spec.provider_fields or {}
-			if type(base_fields) == "table" then
-				for k in pairs(base_fields) do
-					if target_fields[k] == nil and overlay[k] == nil then
-						effective[k] = nil
-					end
-				end
-			end
-		end
-
 		local ok_data, data_err, unknown, bad_field = validate.data_entry(pname, effective, wire_obj.spec)
 		if not ok_data then
 			rec.error = data_err
@@ -272,6 +254,7 @@ local function new_directory(D)
 		end
 
 		local entry = D.models.normalize_entry(pname, decl, false)
+		entry._builtin_seeds = rec.origin ~= "config" and not (type(overlay) == "table" and overlay.models ~= nil)
 		local disposers = {}
 		if type(param_rules) == "table" then
 			local ok_params, p_err = pcall(function()

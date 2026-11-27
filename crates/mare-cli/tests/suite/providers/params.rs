@@ -116,7 +116,7 @@ async fn prepared_output_caps_match_openai_chat_responses_and_google() {
     local(async {
         let mut env = TestEnv::new().await;
         for (model, prefix, key) in [
-            ("deepseek/deepseek-chat", "/compat", "chat"),
+            ("compat/chat-model", "/compat", "chat"),
             ("openai/gpt-6.1-terra", "/openai", "responses"),
             ("google/gemini-2.5-pro", "/google", "google"),
         ] {
@@ -245,7 +245,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
             &mut env,
             &server,
             json!({ "models": {
-            "deepseek/deepseek-flash": { "context_window": 60000, "max_output": 8000 }
+            "compat/reasoner-model": { "context_window": 60000, "max_output": 8000 }
         }, "plugins": { "compact": { "auto": false, "headroom_tokens": 0 } } }),
         )
         .await;
@@ -253,10 +253,10 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
+            mare.config.param_rules = { { match = "compat/reasoner-model", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = {
                     ["max_tokens"] = { at_least = 4000 } } } } } } } } }
-            LLM:set_model("deepseek/deepseek-flash", { save = false })
+            LLM:set_model("compat/reasoner-model", { save = false })
             C.cordis:on("request/build", function(req, next) req.effort = "deep" return next() end)
         "#,
         )
@@ -268,7 +268,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
+            mare.config.param_rules = { { match = "compat/reasoner-model", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = { ["max_tokens"] = 8000 } } } } } } } }
         "#,
         )
@@ -280,7 +280,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
+            mare.config.param_rules = { { match = "compat/reasoner-model", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = function(req)
                     req.body.max_tokens = req.body.max_tokens
                 end } } } } } } }
@@ -596,7 +596,7 @@ async fn parameter_mapping_retained_headers_do_not_gain_provider_credentials() {
         for (model, header, expected) in [
             ("openai/gpt-6.1-terra", "authorization", "Bearer test-openai"),
             ("anthropic/claude-sonnet-5-5", "x-api-key", "test-anthropic"),
-            ("deepseek/deepseek-reasoner", "authorization", "Bearer test-deepseek"),
+            ("compat/reasoner-model", "authorization", "Bearer test-compat"),
             ("google/gemini-2.5-pro", "x-goog-api-key", "test-google"),
         ] {
             send(&h, &server, model).await;

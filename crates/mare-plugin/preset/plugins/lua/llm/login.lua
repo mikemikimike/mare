@@ -253,16 +253,7 @@ return function(D)
 		ctx.bus:emit("llm/providers-changed")
 		ctx.bus:emit("llm/login", { provider = name })
 		if p.catalog or p.list_models then
-			local gen = D.catalog and D.catalog.refresh_gen and D.catalog.refresh_gen(name) or nil
 			ctx:spawn(function()
-				-- Skip if the caller already started a foreground refresh (e.g. onboarding picker)
-				-- or credentials changed again before this background fiber ran.
-				if
-					(gen ~= nil and D.catalog.refresh_gen(name) ~= gen)
-					or (D.catalog.is_in_flight and D.catalog.is_in_flight(name))
-				then
-					return
-				end
 				llm.refresh_catalog(llm, caller, { name = name, force = true })
 			end)
 		end
