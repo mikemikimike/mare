@@ -630,6 +630,75 @@ async fn opencode_go_replays_the_reasoning_item_of_a_tool_call_turn() {
     .await
 }
 
+/// DeepSeek Responses returns reasoning items with `summary: []` and `content: [{ type = "reasoning_text", text = "..." }]`.
+/// Final assistant message must preserve the reasoning text (not empty string) for persistence and cross-wire replay.
+#[tokio::test]
+async fn deepseek_responses_preserves_reasoning_text_when_summary_is_empty() {
+    local(async {
+        let mut env = TestEnv::new().await;
+        let server = MockServer::start().await;
+        let ds_sse = [
+            responses_event(json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "rs_ds1", "type": "reasoning", "summary": [] }
+            })),
+            responses_event(json!({
+                "type": "response.reasoning_text.delta",
+                "item_id": "rs_ds1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Step 1: check files."
+            })),
+            responses_event(json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "rs_ds1",
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [
+                        { "type": "reasoning_text", "text": "Step 1: check files." },
+                        { "type": "reasoning_text", "text": "Step 2: answer concisely." }
+                    ]
+                }
+            })),
+            responses_event(json!({
+                "type": "response.output_text.delta",
+                "delta": "All good."
+            })),
+            responses_event(json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "msg_ds1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "All good." }]
+                }
+            })),
+            responses_event(json!({
+                "type": "response.completed",
+                "response": { "status": "completed", "usage": { "input_tokens": 10, "output_tokens": 5 } }
+            })),
+        ]
+        .concat();
+        server.route("/compat", vec![Resp::sse(ds_sse)]);
+        let h = provider_host(&mut env, &server, json!({})).await;
+        let msg = ask(&h, "deepseek/deepseek-flash").await;
+        let content = msg["content"].as_array().expect("assistant content array");
+        let reasoning = content.iter().find(|b| b["type"] == "reasoning").expect("reasoning block");
+        assert_eq!(
+            reasoning["text"], "Step 1: check files.\n\nStep 2: answer concisely.",
+            "DeepSeek Responses reasoning_text must populate final reasoning block: {msg}"
+        );
+        let text = content.iter().find(|b| b["type"] == "text").expect("text block");
+        assert_eq!(text["text"], "All good.");
+        h.shutdown().await;
+    })
+    .await
+}
+
 fn anthropic_sse(events: &[Value]) -> String {
     events
         .iter()

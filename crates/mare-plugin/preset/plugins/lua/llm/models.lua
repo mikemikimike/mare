@@ -97,11 +97,10 @@ return function(D)
 
 	local function populate_provider(pname, entry)
 		providers[pname] = entry
-		local pruneable = entry._builtin_seeds ~= false
 		for _, m in ipairs(entry.models or {}) do
 			m.provider = pname
 			m.ref = pname .. "/" .. m.id
-			D.catalog.register_static(m.ref, m, pruneable)
+			D.catalog.register_static(m.ref, m)
 			models[m.ref] = apply_overrides(m)
 		end
 		-- user-defined models for this provider: [models."provider/id"]

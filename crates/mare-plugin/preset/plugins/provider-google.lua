@@ -225,7 +225,6 @@ return {
 					efforts = { "low", "medium", "high" },
 					default_effort = "medium",
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 2, output = 10, cache_read = 0.1 },
 				},
 				{
@@ -239,7 +238,6 @@ return {
 					efforts = { "low", "medium", "high" },
 					default_effort = "medium",
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 2, output = 10, cache_read = 0.1 },
 				},
 				{
@@ -252,7 +250,6 @@ return {
 					efforts = { "low", "medium", "high", "xhigh" },
 					default_effort = "high",
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 1.5, output = 7.5, cache_read = 0.075 },
 				},
 				{
@@ -266,7 +263,6 @@ return {
 					efforts = { "low", "medium", "high" },
 					default_effort = "medium",
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 0.75, output = 3.75, cache_read = 0.075 },
 				},
 				{
@@ -277,7 +273,6 @@ return {
 					reasoning = true,
 					efforts = efforts,
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 0.3, output = 2.5, cache_read = 0.03 },
 				},
 			},

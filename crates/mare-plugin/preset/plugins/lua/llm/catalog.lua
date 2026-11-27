@@ -110,7 +110,6 @@ return function(D)
 	local catalog_dir = mare.paths.state .. "/models-cache"
 	local MAX_CACHED_SCOPES = 4
 	local static_models = {}
-	local static_pruneable = {}
 	local refresh_gen = {}
 	local active_scopes = {}
 	local pending_catalog = {}
@@ -613,7 +612,7 @@ return function(D)
 						model_sources[ref] = nil
 						removed = removed + 1
 					elseif static_models[ref] then
-						if has_live and static_pruneable[ref] and not overrides[ref] then
+						if has_live and p._builtin_seeds ~= false and not overrides[ref] then
 							models[ref] = nil
 							model_sources[ref] = nil
 							removed = removed + 1
@@ -1195,10 +1194,9 @@ return function(D)
 		end,
 		ensure_loaded = ensure_loaded,
 		schedule_hydrate = schedule_hydrate,
-		register_static = function(ref, m, pruneable)
+		register_static = function(ref, m)
 			local copy = clone_model(m)
 			static_models[ref] = copy
-			static_pruneable[ref] = pruneable == true or nil
 			init_sources(ref, copy, "static", providers[m.provider])
 		end,
 		clear_provider = function(name)
@@ -1209,7 +1207,6 @@ return function(D)
 			for ref, m in pairs(static_models) do
 				if m.provider == name then
 					static_models[ref] = nil
-					static_pruneable[ref] = nil
 				end
 			end
 			for ref in pairs(model_sources) do

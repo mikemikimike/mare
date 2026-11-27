@@ -3,7 +3,7 @@
 -- budget-based thinking (older models)
 local BUDGETS = { minimal = 1024, low = 4096, medium = 10240, high = 24576, xhigh = 32768 }
 -- adaptive thinking effort (newer models)
-local ADAPTIVE = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "max", max = "max" }
+local ADAPTIVE = { minimal = "low", low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
 
 return {
 	name = "provider-anthropic",
@@ -133,7 +133,7 @@ return {
 
 		-- the Anthropic route's effort mappings, today's
 		-- constants as data. Adaptive models: thinking.type adaptive + output_config.effort
-		-- (minimal → low, xhigh → max, any other level → high); off sends no thinking.
+		-- (minimal → low, low/medium/high/xhigh/max sent verbatim); off sends no thinking.
 		local display = (cfg.reasoning_display == "summarized" or cfg.reasoning_display == "omitted")
 				and cfg.reasoning_display
 			or nil
@@ -300,7 +300,6 @@ return {
 					efforts = { "low", "medium", "high", "xhigh", "max" },
 					default_effort = "high",
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 8, output = 40, cache_read = 0.2, cache_write = 10 },
 				},
 				{
@@ -312,7 +311,6 @@ return {
 					adaptive = true,
 					efforts = efforts,
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 4, output = 20, cache_read = 0.2, cache_write = 5 },
 				},
 				{
@@ -324,7 +322,6 @@ return {
 					adaptive = true,
 					efforts = efforts,
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 2, output = 10, cache_read = 0.1, cache_write = 2.5 },
 				},
 				{
@@ -337,7 +334,6 @@ return {
 					adaptive = true,
 					efforts = efforts,
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 0.1, output = 0.5, cache_read = 0.01, cache_write = 0.125 },
 				},
 				{
@@ -349,7 +345,6 @@ return {
 					reasoning = true,
 					efforts = { "off", "minimal", "low", "medium", "high", "xhigh" },
 					input = { "text", "image" },
-					images = true,
 					cost = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 },
 				},
 			},

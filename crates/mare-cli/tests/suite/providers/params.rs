@@ -458,7 +458,7 @@ async fn unsupported_options_clamp_error_or_pass_as_is() {
         exec(&h, r#"mare.config.param_rules = { { route = "anthropic", on_unsupported = "as_is" } } LLM:set_model("anthropic/claude-sonnet-5-5", { save = false }) LLM:set_effort("max", { save = false })"#)
             .await;
         let body = send(&h, &server, "anthropic/claude-sonnet-5-5").await;
-        assert_eq!(body["output_config"]["effort"], "max", "max clamped to xhigh (sent as max): {body}");
+        assert_eq!(body["output_config"]["effort"], "xhigh", "max clamped to xhigh (sent as xhigh): {body}");
         let kinds: String = eval(
             &h,
             r#"local out = {} for _, r in ipairs(LLM:params_log()) do out[#out + 1] = r.kind end return table.concat(out, " ")"#,

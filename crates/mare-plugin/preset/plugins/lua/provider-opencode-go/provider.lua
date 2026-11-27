@@ -252,7 +252,6 @@ return function(D)
 				-- thinking and cost (~4-5x, one 19-minute runaway); `/effort high` when wanted
 				params = { effort = "medium" },
 				input = { "text", "image" },
-				images = true,
 				cost = { input = 0.15, output = 0.50, cache_read = 0.03, cache_write = 0 },
 			},
 			{
@@ -263,7 +262,6 @@ return function(D)
 				reasoning = true,
 				efforts = { "off", "low", "high", "max" },
 				input = { "text" },
-				images = false,
 				cost = { input = 1.40, output = 4.40, cache_read = 0.26, cache_write = 0 },
 			},
 			{
@@ -279,7 +277,6 @@ return function(D)
 				efforts = { "off", "low", "high", "max" },
 				effort_map = { xhigh = "max" },
 				input = { "text", "image" },
-				images = true,
 				-- Off-peak base rate; peak UTC hours are 2x.
 				cost = { input = 0.15, output = 0.60, cache_read = 0.003, cache_write = 0 },
 			},
@@ -292,7 +289,6 @@ return function(D)
 				efforts = { "off", "high", "max" },
 				effort_map = { xhigh = "max" },
 				input = { "text" },
-				images = false,
 				-- Off-peak base rate; peak UTC hours are 2x.
 				cost = { input = 0.66, output = 1.98, cache_read = 0.022, cache_write = 0 },
 			},
@@ -304,7 +300,6 @@ return function(D)
 				reasoning = true,
 				efforts = { "off", "low", "medium", "high", "xhigh", "max" },
 				input = { "text", "image" },
-				images = true,
 				cost = { input = 0.10, output = 0.50, cache_read = 0.01, cache_write = 0.125 },
 			},
 			{
@@ -315,7 +310,6 @@ return function(D)
 				reasoning = true,
 				efforts = { "off", "low", "medium", "high", "xhigh", "max" },
 				input = { "text", "image" },
-				images = true,
 				cost = { input = 0.10, output = 0.50, cache_read = 0.01, cache_write = 0.125 },
 			},
 			{
@@ -326,7 +320,6 @@ return function(D)
 				reasoning = true,
 				efforts = { "off", "minimal", "low", "medium", "high", "xhigh" },
 				input = { "text", "image" },
-				images = true,
 				cost = { input = 0.10, output = 0.20, cache_read = 0.002, cache_write = 0 },
 			},
 			{
@@ -336,7 +329,6 @@ return function(D)
 				max_output = 131072,
 				reasoning = true,
 				input = { "text", "image" },
-				images = true,
 				cost = { input = 0.14, output = 0.28, cache_read = 0.0028, cache_write = 0 },
 			},
 		},

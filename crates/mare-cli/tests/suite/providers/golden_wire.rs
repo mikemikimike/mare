@@ -189,6 +189,9 @@ async fn wire_bodies_match_the_golden_file() {
         ] {
             cases.push(case(r, "request", Some("high"), None));
         }
+        // Fable 5.2 distinguishes native xhigh and max on Anthropic output_config.effort.
+        cases.push(case("anthropic/claude-fable-5-2", "request", Some("xhigh"), None));
+        cases.push(case("anthropic/claude-fable-5-2", "request", Some("max"), None));
         // The session effort is clamped to the model's declared levels (down, tie, explicit map).
         for (r, e) in [
             ("openai/gpt-6-luna", "max"),

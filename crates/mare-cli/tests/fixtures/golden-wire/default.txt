@@ -114,6 +114,14 @@ POST /localre/chat/completions
 POST /localre/chat/completions
 {"messages":[{"content":"S","role":"system"},{"content":"hi","role":"user"}],"model":"qwen3-plain","stream":true,"stream_options":{"include_usage":true}}
 
+# anthropic/claude-fable-5-2 request xhigh
+POST /anthropic/v1/messages
+{"max_tokens":128000,"messages":[{"content":[{"cache_control":{"type":"ephemeral"},"text":"hi","type":"text"}],"role":"user"}],"model":"claude-fable-5-2","output_config":{"effort":"xhigh"},"stream":true,"system":[{"cache_control":{"type":"ephemeral"},"text":"S","type":"text"}],"thinking":{"display":"summarized","type":"adaptive"}}
+
+# anthropic/claude-fable-5-2 request max
+POST /anthropic/v1/messages
+{"max_tokens":128000,"messages":[{"content":[{"cache_control":{"type":"ephemeral"},"text":"hi","type":"text"}],"role":"user"}],"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"system":[{"cache_control":{"type":"ephemeral"},"text":"S","type":"text"}],"thinking":{"display":"summarized","type":"adaptive"}}
+
 # openai/gpt-6-luna session max
 POST /openai/responses
 {"include":["reasoning.encrypted_content"],"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user"}],"instructions":"S","max_output_tokens":128000,"model":"gpt-6-luna","parallel_tool_calls":true,"prompt_cache_key":"sess-golden","reasoning":{"effort":"max","summary":"auto"},"store":false,"stream":true,"text":{"verbosity":"low"},"tool_choice":"auto"}
