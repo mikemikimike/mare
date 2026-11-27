@@ -578,7 +578,20 @@ return function(D)
 			-- fall back to the first provider that reports being configured
 			for _, p in ipairs(all_providers()) do
 				if p.default_model and (not p.is_configured or p.is_configured()) then
-					m = self:resolve(caller, p.name .. "/" .. p.default_model)
+					local candidate_ref = p.name .. "/" .. p.default_model
+					if models[candidate_ref] then
+						m = self:resolve(caller, candidate_ref)
+					else
+						local first
+						for _, entry in pairs(models) do
+							if entry.provider == p.name and not entry.hidden then
+								if not first or entry.ref < first.ref then
+									first = entry
+								end
+							end
+						end
+						m = first or self:resolve(caller, candidate_ref)
+					end
 					if m and not m.unavailable and (not p.unavailable_for or not p.unavailable_for(m)) then
 						break
 					end
