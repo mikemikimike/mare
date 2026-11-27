@@ -1302,7 +1302,7 @@ async fn dialect_follows_entry_not_name() {
             mare_shared::lua::lua_to_json(h.lua(), v).unwrap()
         }
 
-        let _ = stream_high(&h, "deepseek/deepseek-reasoner").await;
+        let _ = stream_high(&h, "deepseek/deepseek-flash").await;
         let _ = stream_high(&h, "ds2/m1").await;
         let _ = stream_high(&h, "ds3/m1").await;
 

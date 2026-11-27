@@ -245,7 +245,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
             &mut env,
             &server,
             json!({ "models": {
-            "deepseek/deepseek-reasoner": { "context_window": 60000, "max_output": 8000 }
+            "deepseek/deepseek-flash": { "context_window": 60000, "max_output": 8000 }
         }, "plugins": { "compact": { "auto": false, "headroom_tokens": 0 } } }),
         )
         .await;
@@ -253,10 +253,10 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-reasoner", define = { effort = {
+            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = {
                     ["max_tokens"] = { at_least = 4000 } } } } } } } } }
-            LLM:set_model("deepseek/deepseek-reasoner", { save = false })
+            LLM:set_model("deepseek/deepseek-flash", { save = false })
             C.cordis:on("request/build", function(req, next) req.effort = "deep" return next() end)
         "#,
         )
@@ -268,7 +268,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-reasoner", define = { effort = {
+            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = { ["max_tokens"] = 8000 } } } } } } } }
         "#,
         )
@@ -280,7 +280,7 @@ async fn prepared_lower_bound_is_sent_when_the_encoder_omits_the_cap() {
         exec(
             &h,
             r#"
-            mare.config.param_rules = { { match = "deepseek/deepseek-reasoner", define = { effort = {
+            mare.config.param_rules = { { match = "deepseek/deepseek-flash", define = { effort = {
                 only = { "deep" }, options = { { value = "deep", wire = { chat = function(req)
                     req.body.max_tokens = req.body.max_tokens
                 end } } } } } } }
@@ -1240,6 +1240,11 @@ async fn google_thinking_level_maps_minimal_medium_xhigh_and_clamps_to_model_eff
                         "reasoning": true,
                         "reasoning_level": true,
                         "efforts": ["minimal", "low", "medium", "high", "xhigh"]
+                    },
+                    "google/gemini-3-pro-preview": {
+                        "reasoning": true,
+                        "reasoning_level": true,
+                        "efforts": ["low", "high"]
                     }
                 }
             }),

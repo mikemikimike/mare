@@ -77,7 +77,7 @@ async fn wire_host(env: &mut TestEnv, server: &MockServer, extra: Value) -> Arc<
             "provider-opencode-go": {
                 "base_url": format!("{base}/gw"),
                 "routes": { "echo": { "path": "/x", "wire": "echo-chat" } },
-                "model_routes": { "crouton-*": "echo" },
+                "model_routes": { "crouton-*": "echo", "mimo-*": "echo" },
             },
         } }))
         .config(extra)
@@ -383,7 +383,7 @@ async fn prepared_overlay_does_not_run_wire_callbacks_during_compaction_measurem
         let mut env = TestEnv::new().await;
         let server = MockServer::start().await;
         let h = wire_host(&mut env, &server, json!({ "models": {
-            "opencode-go/crouton-alpha-free": { "context_window": 100000, "max_output": 8000 }
+            "opencode-go/mimo-v2.6-flash": { "context_window": 100000, "max_output": 8000 }
         }, "plugins": { "compact": { "threshold_ratio": 1, "headroom_tokens": 0 } } })).await;
         exec(&h, r#"
             BUILDS, APPLIES, MAPS, ENCODES, FINALIZES, WIRES, COMPACT = 0, 0, 0, 0, 0, 0, 0
@@ -406,7 +406,7 @@ async fn prepared_overlay_does_not_run_wire_callbacks_during_compaction_measurem
                 MAPS = MAPS + 1
                 wire.body.level = c.value
             end } } } } }
-            LLM:set_model("opencode-go/crouton-alpha-free", { save = false })
+            LLM:set_model("opencode-go/mimo-v2.6-flash", { save = false })
             local apply = LLM.apply_params
             LLM.apply_params = function(self, ...) APPLIES = APPLIES + 1 return apply(self, ...) end
             C.cordis:on("request/build", function(req, next)
