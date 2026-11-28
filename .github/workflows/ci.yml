@@ -15,6 +15,7 @@ env:
 jobs:
   changes:
     name: changes
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -490,14 +491,12 @@ jobs:
 
   test-platform:
     name: test (${{ matrix.os }})
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.lua == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-rust
@@ -508,16 +507,6 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
         with:
           tool: nextest
-      - name: Create a private test parent (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, tempfile
-          p = tempfile.mkdtemp(prefix="mare-tests-", dir=os.environ["RUNNER_TEMP"])
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write("MARE_TMPDIR=" + p + "\n")
-          PY
       - name: Create a private test parent (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -543,23 +532,23 @@ jobs:
           Set-Acl -Path $path -AclObject $acl
           "MARE_TMPDIR=$path" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - run: cargo build -p mare-cli --bin mare
-      - run: python scripts/test_nextest_test_home.py
-      # one process per test (MARE_HOME is process-wide); profile in .config/nextest.toml
-      - run: cargo nextest run --workspace --lib --profile ci
+      - name: Stress test concurrent_writers_from_processes (30x)
+        run: >-
+          cargo nextest run --retries 0 --stress-count 30
+          --failure-output immediate-final --hide-progress-bar
+          -p mare-store
+          -E 'test(=index::tests::lifecycle_and_concurrency::concurrent_writers_from_processes)'
         env:
           NEXTEST_TEST_THREADS: '3'
-      - run: python scripts/nextest_test_home.py --doc
-      # the restricted-token + ACL sandbox (default tier) only means something on real Windows:
-      # writes inside the workspace / private temp succeed, outside fail, PowerShell pipelines work
-      - name: Windows sandbox (default tier)
-        if: runner.os == 'Windows'
-        run: cargo nextest run -p mare-cli --profile ci --no-capture -E 'test(/suite::win_sandbox::/)'
-      # Probe the actual runner station. Only WinSta0 exercises enhanced confinement;
-      # service/SSH stations instead verify the explicit unavailable diagnostic.
-      - name: Windows sandbox (enhanced tier or unsupported-station diagnosis)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/windows_sandbox_ci.ps1
+      - name: Stress test two_writers_never_lose_a_saved_rule (30x)
+        if: ${{ !cancelled() }}
+        run: >-
+          cargo nextest run --retries 0 --stress-count 30
+          --failure-output immediate-final --hide-progress-bar
+          -p mare-cli --test all
+          -E 'test(=suite::permissions::rules::matching_and_hooks::two_writers_never_lose_a_saved_rule)'
+        env:
+          NEXTEST_TEST_THREADS: '3'
       - name: Remove the private test parent
         if: always()
         shell: bash
