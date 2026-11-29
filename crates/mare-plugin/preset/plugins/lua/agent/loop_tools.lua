@@ -74,7 +74,12 @@ return function(D)
 		local out = {}
 		local any = false
 		for k, v in pairs(res) do
-			if k ~= "content" and k ~= "details" and not (type(k) == "string" and k:sub(1, 6) == "_mare_") then
+			if
+				k ~= "content"
+				and k ~= "details"
+				and k ~= "changes"
+				and not (type(k) == "string" and k:sub(1, 6) == "_mare_")
+			then
 				if k == "truncated" then
 					out.output_truncated = out.output_truncated or v
 				else
@@ -159,6 +164,7 @@ return function(D)
 				},
 			})
 		end
+		local live_changes = type(res) == "table" and type(res.changes) == "table" and res.changes or nil
 		ctx.bus:emit("item/completed", {
 			turn_id = A.turn_id,
 			item_id = call.id,
@@ -172,6 +178,7 @@ return function(D)
 				status = item_status,
 				result = tool_result_meta(res),
 				message = rm,
+				changes = live_changes,
 				result_status = status,
 				execution_status = "unknown",
 				result_entry_id = result_entry_id,

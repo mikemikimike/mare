@@ -172,6 +172,14 @@ return function(D)
 		end
 		display = truncate_result(display)
 		display.terminate = program.terminate
+		if
+			type(display.changes) ~= "table"
+			and type(raw) == "table"
+			and type(raw.changes) == "table"
+			and display.error_code ~= "tool_result_failed"
+		then
+			display.changes = clone_json(raw.changes)
+		end
 		return display, program
 	end
 	local function coded_failure(err)
