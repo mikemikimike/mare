@@ -34,6 +34,7 @@
 | `ctx.agent:delete_queued(input_id)` | Remove one queued input item by `input_id`. |
 | `ctx.agent:enqueue(input, owner, opts)` | Durably enqueue an input item into the active session inbox without starting a turn, returning a receipt scoped to the active session owner. |
 | `ctx.agent:get()` | Snapshot of current agent activity (`busy`, `turn_id`, `queued` count, `model`, `effort`, `activity`). |
+| `ctx.agent:input_turn(input_id)` | Return the `turn_id` that claimed a queued `input_id` in the current session, independent of model context compaction. |
 | `ctx.agent:interrupted()` | True when the conversation context ends mid-turn and the loop can resume via `continue()`. |
 | `ctx.agent:list_messages(opts)` | Current conversation messages visible to the model (optionally paginated by cursor and limit). |
 | `ctx.agent:list_queue()` | Queued inputs in delivery order (steer items first, then follow-ups; image metadata only). |
@@ -1102,6 +1103,7 @@
 | `mare.plugins.fetch_catalog()` |  |
 | `mare.plugins.mare_news()` |  |
 | `mare.plugins.ensure_runtime()` | Ensure mare's bundled runtime assets (`mare.paths.runtime`, including `skills/`, `types/`, and `plugins/`) are extracted and up to date for this binary, waiting on the cross-process runtime lock if a background refresh is already in progress. |
+| `mare.plugins.bundled_models_dev()` |  |
 | `mare.plugins.read_resource(path, opts)` | Read a UTF-8 read-only resource from an installed package's `resources/<path>` directory (in load order, or scoped to `opts.package`), falling back to built-in `preset/resources/<path>`. Files ending in `.gz` are transparently gunzipped. Returns `nil` when not found. |
 | `mare.plugins.dirs(kind)` | The installed packages' `skills/`, `prompts/`, `themes/` or `types/` directories (or custom paths declared in `mare-plugin.toml`, or package roots when `kind` is omitted), in load order (`context` reads skills and prompts, `theme-default` reads themes). Empty under `--no-user-plugins` (`mare.no_user_plugins`): no package loads, nor its content. |
 
