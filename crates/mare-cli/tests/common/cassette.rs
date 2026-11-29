@@ -209,6 +209,14 @@ fn volatile_strings() -> &'static [(regex::Regex, &'static str)] {
     RE.get_or_init(|| {
         [
             (r"\b(call|toolu|fc|tool)_[A-Za-z0-9_-]{6,}", "$1_ID"),
+            // Only the plugin-authoring copy under the bundled runtime's `data/runtime/skills`
+            // root is absent from older cassettes. A user, project, or package override with the
+            // same name has a different location and remains part of the comparison. Consume its
+            // leading newline separator too, since skills_scan.lua joins entries with `\n`.
+            (
+                r"(?s)\n  <skill>\n    <name>plugin-authoring</name>\n    <description>.*?</description>\n    <location>(?:<HOME>)?[^<\n]*[/\\]data[/\\]runtime[/\\]skills[/\\]plugin-authoring[/\\]SKILL\.md</location>\n  </skill>",
+                "",
+            ),
             (r"<cwd>\n[^\n]+", "<cwd>\n<PATH>"),
             (r"(/run|/tmp|/mnt|/home|/Users|/private|/var/folders)/[^\s\x22]*", "<PATH>"),
             (r"[A-Za-z]:\\[^\s\x22]*", "<PATH>"),
@@ -216,6 +224,7 @@ fn volatile_strings() -> &'static [(regex::Regex, &'static str)] {
                 r"(?s)<environment>\n.*?\n</environment>",
                 "<environment>\nOS: <OS>\nShell for commands: <SHELL>\n</environment>",
             ),
+            (r"(?s)\n\n<skills>\n.*?<available_skills>\n\s*</available_skills>\n</skills>", ""),
             (r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "<UUID>"),
             // session entry ids, only where a compaction summary names the range it replaced
             // ("summarized: entries <id> … <id>"); any other 16-hex value (a checksum in a message
@@ -507,6 +516,46 @@ mod tests {
         let replay = replay_with_body(recorded);
         assert_eq!(replay.respond(&request("/v1/messages", actual)).status, 200);
         replay.assert_done();
+    }
+
+    #[test]
+    fn cassette_normalizes_only_the_new_bundled_plugin_authoring_skill() {
+        let recorded = r#"{"instructions":"before\n\n<cwd>\n/old/path\n</cwd>"}"#;
+        let current = r#"{"instructions":"before\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\n\n<available_skills>\n  <skill>\n    <name>plugin-authoring</name>\n    <description>Author plugins</description>\n    <location><HOME>/data/runtime/skills/plugin-authoring/SKILL.md</location>\n  </skill>\n</available_skills>\n</skills>\n\n<cwd>\n/new/path\n</cwd>"}"#;
+        assert_eq!(canonical_body(recorded), canonical_body(current));
+
+        let other_skill = "  <skill>\n    <name>other</name>\n    <description>Another skill</description>\n  </skill>";
+        let current_value: serde_json::Value = serde_json::from_str(current).unwrap();
+        let current_instructions = current_value["instructions"].as_str().unwrap();
+        let with_another_skill = serde_json::json!({
+            "instructions": current_instructions.replace("</available_skills>", &format!("{other_skill}\n</available_skills>"))
+        })
+        .to_string();
+        let recorded_with_another_skill = serde_json::json!({
+            "instructions": format!(
+                "before\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\n\n<available_skills>\n{other_skill}\n</available_skills>\n</skills>\n\n<cwd>\n/old/path\n</cwd>"
+            )
+        })
+        .to_string();
+        assert_eq!(canonical_body(&recorded_with_another_skill), canonical_body(&with_another_skill));
+
+        let changed_another_skill = with_another_skill.replace("Another skill", "Changed skill");
+        assert_ne!(canonical_body(&recorded_with_another_skill), canonical_body(&changed_another_skill));
+
+        let windows_bundled = current.replace("<HOME>/data/runtime/skills", "<HOME>\\\\data\\\\runtime/skills");
+        assert_eq!(canonical_body(recorded), canonical_body(&windows_bundled));
+
+        let custom_authoring = current.replace("Author plugins", "User authoring instructions v1").replace(
+            "<location><HOME>/data/runtime/skills/plugin-authoring/SKILL.md</location>",
+            "<location><HOME>/config/skills/plugin-authoring/SKILL.md</location>",
+        );
+        let changed_custom_authoring =
+            custom_authoring.replace("User authoring instructions v1", "User authoring instructions v2");
+        assert_ne!(
+            canonical_body(&custom_authoring),
+            canonical_body(&changed_custom_authoring),
+            "a user skill that shadows the bundled name must remain significant"
+        );
     }
 
     #[test]
