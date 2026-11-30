@@ -2,6 +2,39 @@
 
 use super::*;
 
+#[cfg(unix)]
+async fn capture_shell_spill_refs(host: &mare_host::Host) {
+    global(host, "SHELL_353_SPILL", host.service_table("spill").expect("built-in spill service"));
+    global(host, "SHELL_353_SESSION", host.service_table("session").expect("session service"));
+    exec(
+        host,
+        r#"
+        SHELL_353_SPILLS = {}
+        SHELL_353_SAVE_ATTEMPTS = 0
+        SHELL_353_SAVE_ERROR = nil
+        SHELL_353_SAVE_STARTED = false
+        SHELL_353_SAVE_DONE = false
+        local save_owned = SHELL_353_SPILL.save_owned
+        SHELL_353_SPILL.save_owned = function(self, owner, content, opts)
+            SHELL_353_SAVE_ATTEMPTS = SHELL_353_SAVE_ATTEMPTS + 1
+            if SHELL_353_SAVE_WAIT then
+                SHELL_353_SAVE_STARTED = true
+                SHELL_353_SAVE_WAIT:recv()
+            end
+            local ok, ref = pcall(save_owned, self, owner, content, opts)
+            SHELL_353_SAVE_DONE = true
+            if not ok then
+                SHELL_353_SAVE_ERROR = tostring(ref)
+                error(ref)
+            end
+            SHELL_353_SPILLS[#SHELL_353_SPILLS + 1] = { owner = owner, ref = ref }
+            return ref
+        end
+        "#,
+    )
+    .await;
+}
+
 /// Codex textarea.rs:3560-3573: shifted delete keys retain normal character deletion.
 #[tokio::test]
 async fn shifted_delete_keys_reach_the_editor() {
@@ -457,6 +490,567 @@ async fn entering_shell_with_unchanged_raw_text_invalidates_pending_completion()
         .await;
         t.step().await;
         assert!(!t.screen().contains("STALE-SAME-TEXT"), "{}", t.screen());
+    })
+    .await
+}
+
+#[cfg(unix)]
+fn shell_backing(node: &mare_shared::ui::Node) -> Option<&std::sync::Arc<mare_shared::ui::Node>> {
+    use mare_shared::ui::Node;
+    match node {
+        Node::Shared(body) => Some(body),
+        Node::Lines(nodes) => nodes.iter().find_map(shell_backing),
+        Node::Indent { child, .. } | Node::Clip { child, .. } => shell_backing(child),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn shell_body_text(node: &mare_shared::ui::Node) -> String {
+    use mare_shared::ui::Node;
+    match node {
+        Node::Paragraph { line, .. } | Node::Line(line) => line.plain(),
+        Node::Lines(nodes) => nodes.iter().map(shell_body_text).collect::<Vec<_>>().join("\n"),
+        Node::Indent { child, .. } | Node::Clip { child, .. } => shell_body_text(child),
+        Node::Shared(body) => shell_body_text(body),
+        _ => String::new(),
+    }
+}
+
+#[cfg(unix)]
+fn shared_shell_body(nodes: &(mare_shared::ui::Node, mare_shared::ui::Node)) -> String {
+    let collapsed = shell_backing(&nodes.0).expect("collapsed backing");
+    let expanded = shell_backing(&nodes.1).expect("expanded backing");
+    assert!(std::sync::Arc::ptr_eq(collapsed, expanded), "actual Rust nodes must share the output");
+    shell_body_text(collapsed)
+}
+
+/// Repro #217: inspect actual committed Rust block data, before and after eviction.
+#[cfg(unix)]
+#[tokio::test]
+async fn repro_217_shell_mode_shares_output_backing_and_keeps_visual_clipping() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": { "shell-mode": { "retained_blocks": 1, "expanded_max_bytes": 4096, "preview_lines": 5 } }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        t.vt.type_str("!!echo share-small");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until_vt("short output block", |t| t.vt.tool_block_nodes().len() == 1).await;
+        assert_eq!(shared_shell_body(&t.vt.tool_block_nodes()[0]), "share-small");
+
+        t.vt.type_str(r#"!!awk 'BEGIN{for(i=1;i<=100;i++) printf "multi-%03d\n", i}'"#);
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until("multiline output", |s| s.contains("95 more lines")).await;
+        let before = shared_shell_body(&t.vt.tool_block_nodes()[1]);
+        assert!(before.contains("multi-100"));
+
+        t.vt.type_str(r#"!!awk 'BEGIN{for(i=1;i<=3000;i++) printf "界"}'"#);
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until_vt("bounded UTF-8 output and evicted older block", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 3
+                && shell_body_text(&nodes[1].0).contains("multi-001")
+                && !shell_body_text(&nodes[1].0).contains("multi-100")
+        })
+        .await;
+        let nodes = t.vt.tool_block_nodes();
+        let old = shared_shell_body(&nodes[1]);
+        let recent = shared_shell_body(&nodes[2]);
+        assert!(old.contains("multi-001") && !old.contains("multi-100") && old.len() < before.len() / 2);
+        assert!(recent.starts_with("界") && recent.len() <= 4096, "retained UTF-8 body: {} bytes", recent.len());
+        let lines = mare_tui::render::render_node(&nodes[1].0, 100, &mare_shared::style::Theme::default(), 0);
+        assert!(lines.iter().any(|l| l.plain().contains("95 output lines omitted")));
+        for node in [&nodes[2].0, &nodes[2].1] {
+            let lines = mare_tui::render::render_node(node, 100, &mare_shared::style::Theme::default(), 0);
+            assert!(lines.iter().skip(1).any(|l| l.plain().contains("界")), "UTF-8 text must be visible");
+        }
+
+        // Evict the already bounded single-line output, keeping its nonempty UTF-8 preview.
+        t.vt.type_str("!!seq 1 100");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        let prior = shell_backing(&nodes[2].0).unwrap().clone();
+        drop(nodes);
+        t.until_vt("third large block committed and prior backing replaced", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 4 && shell_backing(&nodes[2].0).is_some_and(|now| !std::sync::Arc::ptr_eq(&prior, now))
+        })
+        .await;
+        let nodes = t.vt.tool_block_nodes();
+        let retained = shared_shell_body(&nodes[2]);
+        assert!(retained.starts_with("界") && retained.len() <= 4096);
+    })
+    .await
+}
+
+/// Wrapped screen rows and omitted original lines are different units after eviction.
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_evicted_wrapped_output_separates_folded_rows_and_omitted_lines() {
+    use mare_shared::ui::Node;
+    fn find_clip(node: &Node) -> Option<&Node> {
+        match node {
+            Node::Clip { .. } => Some(node),
+            Node::Indent { child, .. } => find_clip(child),
+            Node::Lines(items) => items.iter().find_map(find_clip),
+            _ => None,
+        }
+    }
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({"plugins": {"shell-mode": {"retained_blocks": 1, "expanded_max_bytes": 16384, "preview_lines": 5}}}),
+            json!({}), 44, 30, |_| {},
+        ).await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        t.vt.type_str(r#"!!awk 'BEGIN{for(i=1;i<=100;i++) printf "wrapped-%03d alpha beta gamma delta epsilon zeta eta theta iota kappa\n", i}'"#);
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until_vt("long output committed", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 1 && shell_body_text(&nodes[0].0).contains("wrapped-100")
+        }).await;
+        let theme = mare_shared::style::Theme::default();
+        let width = 40;
+        let render = |node: &Node| mare_tui::render::render_node(node, width, &theme, 0);
+        let nodes = t.vt.tool_block_nodes();
+        let before = find_clip(&nodes[0].0).unwrap();
+        let Node::Clip { max, omitted, child, .. } = before else { unreachable!() };
+        let folded = render(child).len().saturating_sub(*max);
+        assert!(*omitted == 0 && folded > 95, "long lines must wrap");
+        assert!(render(before).iter().any(|l| l.plain() == format!("… {folded} more lines (ctrl+o to expand)")));
+        drop(nodes);
+
+        t.vt.type_str("!!seq 1 100");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until_vt("wrapped output eviction applied", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 2 && !shell_body_text(&nodes[0].0).contains("wrapped-100")
+        }).await;
+        let nodes = t.vt.tool_block_nodes();
+        let after = find_clip(&nodes[0].0).unwrap();
+        let Node::Clip { max, omitted, child, .. } = after else { unreachable!() };
+        let folded = render(child).len().saturating_sub(*max);
+        assert_eq!(*omitted, 95, "five logical output lines remain");
+        assert!(folded > 0, "the remaining logical lines still wrap");
+        let hints = render(after).iter().map(|l| l.plain()).collect::<Vec<_>>();
+        assert!(hints.contains(&format!("… {folded} more lines (ctrl+o to expand)")), "{hints:?}");
+        assert!(hints.contains(&"… 95 output lines omitted (ctrl+o for details)".into()), "{hints:?}");
+        let retained = shared_shell_body(&nodes[0]);
+        assert_eq!(retained.lines().count(), 5);
+        assert!(!retained.contains("wrapped-100"));
+    }).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_spills_older_large_outputs_and_keeps_recent_expandable() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": {
+                    "shell-mode": {
+                        "retained_blocks": 2,
+                        "preview_lines": 5,
+                        "expanded_max_bytes": 16 * 1024
+                    }
+                }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        capture_shell_spill_refs(&t.vt.host).await;
+
+        exec(
+            &t.vt.host,
+            r#"
+            SHELL_353_PUSHES, SHELL_353_UPDATES = {}, {}
+            local orig_push = mare.ui.push
+            mare.ui.push = function(kind, opts)
+                local id = orig_push(kind, opts)
+                if kind == "tool" and type(opts) == "table" and opts.expanded then
+                    SHELL_353_PUSHES[#SHELL_353_PUSHES + 1] = mare.json.encode(opts.expanded)
+                end
+                return id
+            end
+            local orig_update = mare.ui.update
+            mare.ui.update = function(id, opts)
+                if type(opts) == "table" and opts.expanded then
+                    SHELL_353_UPDATES[#SHELL_353_UPDATES + 1] = mare.json.encode(opts.expanded)
+                end
+                return orig_update(id, opts)
+            end
+            "#,
+        )
+        .await;
+
+        for run in 1..=3 {
+            let cmd = format!("!awk 'BEGIN{{for(i=1;i<=120;i++) printf \"run{run}-line-%03d %080d\\n\", i, i}}'");
+            t.vt.type_str(&cmd);
+            t.key(KeyCode::Enter, Modifiers::NONE);
+            let marker = format!("run{run}-line-001");
+            t.until("shell output committed", |s| s.contains(&marker)).await;
+        }
+
+        t.until_vt("oldest shell output eviction update", |t| {
+            futures_util::FutureExt::now_or_never(eval::<i64>(&t.vt.host, "return #SHELL_353_UPDATES")).unwrap_or(0)
+                == 1
+        })
+        .await;
+
+        t.until_vt("oldest Rust block replaced", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 3 && !shell_body_text(&nodes[0].0).contains("run1-line-120")
+        })
+        .await;
+        let nodes = t.vt.tool_block_nodes();
+        let first = shared_shell_body(&nodes[0]);
+        assert!(first.len() <= 4096 && first.contains("run1-line-001") && !first.contains("run1-line-120"));
+        assert!(shared_shell_body(&nodes[1]).contains("run2-line-120"));
+        assert!(shared_shell_body(&nodes[2]).contains("run3-line-120"));
+
+        let (updates, spill_id, owner, path, content, evicted, second, third): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = eval(
+            &t.vt.host,
+            r#"
+            local saved = assert(
+                SHELL_353_SPILLS[1],
+                ("old output must be saved on eviction (attempts=%d, error=%s)"):format(
+                    SHELL_353_SAVE_ATTEMPTS,
+                    tostring(SHELL_353_SAVE_ERROR)
+                )
+            )
+            local ref = saved.ref
+            local output = SHELL_353_SPILL:read_owned(saved.owner, ref.spill_id).content
+            return #SHELL_353_UPDATES, ref.spill_id, saved.owner, ref.path or "", output,
+                SHELL_353_UPDATES[1] or "", SHELL_353_PUSHES[2] or "", SHELL_353_PUSHES[3] or ""
+            "#,
+        )
+        .await;
+        assert_eq!(updates, 1, "the oldest large block should be compacted once");
+        assert!(!owner.is_empty());
+        assert!(!spill_id.is_empty(), "eviction must retain a real mare.spill locator");
+        assert!(path.contains("/spill-results/"), "spill must use Mare's session-owned storage: {path}");
+        assert!(content.contains("run1-line-001") && content.contains("run1-line-120"), "{content}");
+        assert!(evicted.contains(&path), "evicted expanded output must retain the retrieval path: {evicted}");
+        assert!(evicted.contains("run1-line-001") && !evicted.contains("run1-line-120"), "{evicted}");
+        assert!(second.contains("run2-line-120"), "recent output remains expandable: {second}");
+        assert!(third.contains("run3-line-120"), "recent output remains expandable: {third}");
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_evicts_already_spilled_backing_without_saving_again() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": { "shell-mode": { "retained_blocks": 1, "expanded_max_bytes": 4096, "preview_lines": 5 } }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        capture_shell_spill_refs(&t.vt.host).await;
+        for run in 1..=2 {
+            let cmd = format!("!!awk 'BEGIN{{for(i=1;i<=120;i++) printf \"spilled{run}-%03d %080d\\n\", i, i}}'");
+            t.vt.type_str(&cmd);
+            t.key(KeyCode::Enter, Modifiers::NONE);
+            let marker = format!("spilled{run}-001");
+            t.until("spill output committed", |s| s.contains(&marker)).await;
+            if run == 1 {
+                let body = shared_shell_body(&t.vt.tool_block_nodes()[0]);
+                assert!(body.len() <= 4096 && body.contains("spilled1-020") && !body.contains("spilled1-120"));
+            }
+        }
+        t.until_vt("already-spilled block eviction applied", |t| {
+            let nodes = t.vt.tool_block_nodes();
+            nodes.len() == 2 && !shell_body_text(&nodes[0].0).contains("spilled1-020")
+        })
+        .await;
+        let nodes = t.vt.tool_block_nodes();
+        let old = shared_shell_body(&nodes[0]);
+        let recent = shared_shell_body(&nodes[1]);
+        assert!(old.contains("spilled1-001") && !old.contains("spilled1-020") && old.len() < recent.len());
+        assert!(recent.contains("spilled2-020") && !recent.contains("spilled2-120") && recent.len() <= 4096);
+        assert_eq!(
+            eval::<i64>(&t.vt.host, "return SHELL_353_SAVE_ATTEMPTS").await,
+            2,
+            "eviction must reuse the original spill"
+        );
+        let (old_path, content): (String, String) = eval(
+            &t.vt.host,
+            r#"
+            local saved = assert(SHELL_353_SPILLS[1], tostring(SHELL_353_SAVE_ERROR))
+            assert(SHELL_353_SPILLS[2], tostring(SHELL_353_SAVE_ERROR))
+            return saved.ref.path,
+                SHELL_353_SPILL:read_owned(saved.owner, saved.ref.spill_id).content
+        "#,
+        )
+        .await;
+        assert!(shell_body_text(&nodes[0].1).contains(&old_path));
+        assert!(content.contains("spilled1-001") && content.contains("spilled1-120"));
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_spill_failure_falls_back_to_truncated_output() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": {
+                    "shell-mode": {
+                        "expanded_max_bytes": 4096,
+                        "retained_blocks": 1,
+                        "preview_lines": 5
+                    }
+                }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        capture_shell_spill_refs(&t.vt.host).await;
+        exec(
+            &t.vt.host,
+            r#"
+            SHELL_353_SAVE_ATTEMPTS = 0
+            SHELL_353_FAILURE_PUSHES = {}
+            SHELL_353_SPILL.save_owned = function()
+                SHELL_353_SAVE_ATTEMPTS = SHELL_353_SAVE_ATTEMPTS + 1
+                error("injected spill write failure")
+            end
+            local orig_push = mare.ui.push
+            mare.ui.push = function(kind, opts)
+                local id = orig_push(kind, opts)
+                if kind == "tool" and type(opts) == "table" and opts.expanded then
+                    SHELL_353_FAILURE_PUSHES[#SHELL_353_FAILURE_PUSHES + 1] = mare.json.encode(opts.expanded)
+                end
+                return id
+            end
+            "#,
+        )
+        .await;
+
+        t.vt.type_str("!!awk 'BEGIN{for(i=1;i<=120;i++) printf \"spill-fail-%03d %080d\\n\", i, i}'");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until("shell output after spill failure", |s| s.contains("spill-fail-001")).await;
+        let (attempts, expanded): (i64, String) = eval(
+            &t.vt.host,
+            r#"return SHELL_353_SAVE_ATTEMPTS, SHELL_353_FAILURE_PUSHES[#SHELL_353_FAILURE_PUSHES] or """#,
+        )
+        .await;
+        assert_eq!(attempts, 1, "oversized output should attempt one spill save");
+        assert!(expanded.contains("output truncated"), "spill failure must show a bounded fallback: {expanded}");
+        assert!(!expanded.contains("/spill-results/"), "failed save must not claim a retrievable file: {expanded}");
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_discards_output_if_session_changes_during_spill_save() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": {
+                    "shell-mode": {
+                        "expanded_max_bytes": 4096,
+                        "retained_blocks": 1,
+                        "preview_lines": 5
+                    }
+                }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        capture_shell_spill_refs(&t.vt.host).await;
+        global(&t.vt.host, "SHELL_353_AGENT", t.vt.host.service_table("agent").unwrap());
+        let original_owner: String = eval(&t.vt.host, "return SHELL_353_SESSION:info().session_id").await;
+        exec(
+            &t.vt.host,
+            r#"
+            SHELL_353_SAVE_GATE, SHELL_353_SAVE_WAIT = mare.task.channel()
+            SHELL_353_STALE_PUSHES, SHELL_353_APPEND_CALLS = 0, 0
+            local orig_push = mare.ui.push
+            mare.ui.push = function(kind, opts)
+                if kind == "tool" and type(opts) == "table" and opts.node
+                    and mare.json.encode(opts.node):find("stale-output-001", 1, true)
+                then
+                    SHELL_353_STALE_PUSHES = SHELL_353_STALE_PUSHES + 1
+                end
+                return orig_push(kind, opts)
+            end
+            local orig_append = SHELL_353_AGENT.append
+            SHELL_353_AGENT.append = function(...)
+                SHELL_353_APPEND_CALLS = SHELL_353_APPEND_CALLS + 1
+                return orig_append(...)
+            end
+            "#,
+        )
+        .await;
+
+        t.vt.type_str("!awk 'BEGIN{for(i=1;i<=120;i++) printf \"stale-output-%03d %080d\\n\", i, i}'");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until_vt("real spill save is suspended", |t| {
+            futures_util::FutureExt::now_or_never(eval::<bool>(&t.vt.host, "return SHELL_353_SAVE_STARTED"))
+                .unwrap_or(false)
+        })
+        .await;
+
+        t.submit("/new").await;
+        let current_owner: String = eval(&t.vt.host, "return SHELL_353_SESSION:info().session_id").await;
+        assert_ne!(original_owner, current_owner, "the test must switch sessions while save_owned is pending");
+        exec(&t.vt.host, "SHELL_353_SAVE_GATE:send(true)").await;
+        t.until_vt("real spill save resumes", |t| {
+            futures_util::FutureExt::now_or_never(eval::<bool>(&t.vt.host, "return SHELL_353_SAVE_DONE"))
+                .unwrap_or(false)
+        })
+        .await;
+
+        let (spill_attempts, stale_pushes, append_calls, current_messages): (i64, i64, i64, String) = eval(
+            &t.vt.host,
+            r#"
+            return SHELL_353_SAVE_ATTEMPTS, SHELL_353_STALE_PUSHES, SHELL_353_APPEND_CALLS,
+                mare.json.encode(SHELL_353_AGENT:list_messages().data)
+            "#,
+        )
+        .await;
+        assert_eq!(spill_attempts, 1, "the test must exercise the real spill service path");
+        assert_eq!(stale_pushes, 0, "old-session output must not create a block after switching sessions");
+        assert_eq!(append_calls, 0, "old-session output must not append to the new session context");
+        assert!(!current_messages.contains("stale-output-001"), "new session messages: {current_messages}");
+    })
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shell_mode_spill_ownership_survives_reload_and_session_change() {
+    local(async {
+        let mut t = Term::with_all_builtins(
+            json!([]),
+            json!({
+                "plugins": {
+                    "shell-mode": {
+                        "preview_lines": 5,
+                        "retained_blocks": 1,
+                        "expanded_max_bytes": 4096
+                    }
+                }
+            }),
+            json!({}),
+            100,
+            30,
+            |_| {},
+        )
+        .await;
+        t.until_vt("startup", |t| !t.vt.starting()).await;
+        capture_shell_spill_refs(&t.vt.host).await;
+        let owner_a: String = eval(&t.vt.host, "return SHELL_353_SESSION:info().session_id").await;
+
+        t.vt.type_str("!!awk 'BEGIN{for(i=1;i<=120;i++) printf \"owner-a-%03d %080d\\n\", i, i}'");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until("session A spill output", |screen| screen.contains("owner-a-001")).await;
+        let (saved_owner, spill_id, path, content_a): (String, String, String, String) = eval(
+            &t.vt.host,
+            r#"
+            local saved = assert(
+                SHELL_353_SPILLS[1],
+                ("large session A output should spill immediately (attempts=%d, error=%s)"):format(
+                    SHELL_353_SAVE_ATTEMPTS,
+                    tostring(SHELL_353_SAVE_ERROR)
+                )
+            )
+            return saved.owner, saved.ref.spill_id, saved.ref.path or "",
+                SHELL_353_SPILL:read_owned(saved.owner, saved.ref.spill_id).content
+            "#,
+        )
+        .await;
+        assert_eq!(saved_owner, owner_a);
+        assert!(!spill_id.is_empty());
+        assert!(path.contains("/spill-results/"), "expected the session-owned spill path: {path}");
+        assert!(content_a.contains("owner-a-001") && content_a.contains("owner-a-120"));
+
+        t.submit("/reload shell-mode").await;
+        t.until("targeted shell-mode reload", |screen| screen.contains("Reloaded 1 plugin(s)")).await;
+        assert!(t.screen().contains("owner-a-001"), "the old shell block remains in the transcript after reload");
+        let after_reload: String = eval(
+            &t.vt.host,
+            "return SHELL_353_SPILL:read_owned(SHELL_353_SPILLS[1].owner, SHELL_353_SPILLS[1].ref.spill_id).content",
+        )
+        .await;
+        assert!(after_reload.contains("owner-a-120"), "reload must not invalidate the block's spill reference");
+
+        t.submit("/new").await;
+        let owner_b: String = eval(&t.vt.host, "return SHELL_353_SESSION:info().session_id").await;
+        assert_ne!(owner_a, owner_b, "/new must switch to a new spill owner");
+        let (old_output, owner_b_can_read_a): (String, bool) = eval(
+            &t.vt.host,
+            r#"
+            local saved = SHELL_353_SPILLS[1]
+            local output = SHELL_353_SPILL:read_owned(saved.owner, saved.ref.spill_id).content
+            local ok = pcall(SHELL_353_SPILL.read_owned, SHELL_353_SPILL, SHELL_353_SESSION:info().session_id, saved.ref.spill_id)
+            return output, ok
+            "#,
+        )
+        .await;
+        assert!(old_output.contains("owner-a-120"), "session change must leave session A's spill retrievable");
+        assert!(!owner_b_can_read_a, "session B must not read a session A spill_id");
+
+        t.vt.type_str("!!awk 'BEGIN{for(i=1;i<=120;i++) printf \"owner-b-%03d %080d\\n\", i, i}'");
+        t.key(KeyCode::Enter, Modifiers::NONE);
+        t.until("session B spill output", |screen| screen.contains("owner-b-001")).await;
+        let (saved_owner_b, spill_id_b, content_b, owner_a_can_read_b): (String, String, String, bool) = eval(
+            &t.vt.host,
+            r#"
+            local saved_a, saved_b = SHELL_353_SPILLS[1], SHELL_353_SPILLS[2]
+            local output = SHELL_353_SPILL:read_owned(saved_b.owner, saved_b.ref.spill_id).content
+            local ok = pcall(SHELL_353_SPILL.read_owned, SHELL_353_SPILL, saved_a.owner, saved_b.ref.spill_id)
+            return saved_b.owner, saved_b.ref.spill_id, output, ok
+            "#,
+        )
+        .await;
+        assert_eq!(saved_owner_b, owner_b);
+        assert!(!spill_id_b.is_empty());
+        assert!(content_b.contains("owner-b-001") && content_b.contains("owner-b-120"));
+        assert!(!owner_a_can_read_b, "session A must not read a session B spill_id");
     })
     .await
 }
