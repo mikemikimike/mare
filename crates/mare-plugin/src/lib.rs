@@ -1034,12 +1034,7 @@ pub fn install(lua: &Lua, env: &Env) -> mlua::Result<Table> {
     )?;
     config_origin::install(lua, &mare)?;
     // small std additions used by plugins (documented in types/mare/std.lua)
-    lua.load(
-        "function table.copy(t) local o = {} for k, v in pairs(t) do o[k] = v end return o end\n\
-         function table.find(t, x) for i, v in ipairs(t) do if v == x then return i end end return nil end",
-    )
-    .set_name("@core/table")
-    .exec()?;
+    lua.load(include_str!("../preset/core_table.lua")).set_name("@core/table").exec()?;
     // mare.caller_site(): "file:line" of the nearest caller outside the core prelude (for `/config`
     // sources, Neovim `:verbose set` style). The debug library isn't loaded, so ask mlua.
     // `mare.caller_site(skip)` skips that many more frames first: a plugin's `config_api` function
@@ -1786,11 +1781,16 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("preset/plugins/lua/plugins/news.lua"),
         )
         .unwrap();
+        let mare_lib_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("preset/plugins/lua/mare_lib.lua"),
+        )
+        .unwrap();
         let (seen_calls, upgrade_calls, upgrade_shown): (usize, usize, usize) = lua
             .load(format!(
                 r###"
                 local function run_case(seen_version)
                     local calls, shown = 0, 0
+                    package.loaded.mare_lib = (function() {mare_lib_src} end)()
                     mare = {{
                         version = "1.0.3",
                         paths = {{ state = "/tmp" }},

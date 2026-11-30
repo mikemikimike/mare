@@ -3,6 +3,10 @@ use std::sync::atomic::Ordering;
 use mare_shared::ui::{UiCmd, UiShared};
 use mlua::Lua;
 
+fn install_core_table(lua: &Lua) {
+    lua.load(include_str!("../../../mare-plugin/preset/core_table.lua")).set_name("@core/table").exec().unwrap();
+}
+
 fn setup_ui() -> (Lua, std::sync::Arc<UiShared>, tokio::sync::mpsc::UnboundedReceiver<UiCmd>) {
     let lua = Lua::new();
     let shared = UiShared::new();
@@ -372,6 +376,7 @@ fn editor_state_and_completion_registry_apis_validate_and_track_state() {
 #[tokio::test]
 async fn presentations_lua_skips_markdown_scan_without_presenters_and_caches_with_presenters() {
     let lua = Lua::new();
+    install_core_table(&lua);
     let shared = UiShared::new();
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     *shared.tx.write().unwrap() = Some(tx);
@@ -501,6 +506,7 @@ async fn presentations_lua_skips_markdown_scan_without_presenters_and_caches_wit
 #[tokio::test]
 async fn transcript_lua_updates_projected_view_after_last_presenter_removed() {
     let lua = Lua::new();
+    install_core_table(&lua);
     let shared = UiShared::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     *shared.tx.write().unwrap() = Some(tx);
