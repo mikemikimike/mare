@@ -113,9 +113,100 @@ return function(D)
 		flush_tool_updates()
 	end)
 
+	local REFRESH_BACKOFF_BASE_MS = 2000
+	local REFRESH_BACKOFF_MAX_MS = 60000
+	local REFRESH_RETRY_AFTER_MAX_MS = 300000
+
+	local function clear_backoff(e)
+		e.refresh_backoff_until = nil
+		e.refresh_backoff_failures = nil
+	end
+
+	local function in_refresh_backoff(e)
+		return e ~= nil and e.refresh_backoff_until ~= nil and mare.task.clock() < e.refresh_backoff_until
+	end
+
+	local function refresh_backoff_error(e)
+		local remaining_ms = math.max(1, math.ceil((e.refresh_backoff_until or 0) - mare.task.clock()))
+		local msg = e.error or ("OAuth token refresh temporarily failed for " .. e.name)
+		return mare.error("mcp.refresh_transient", msg, {
+			retry_after_ms = remaining_ms,
+			backoff_active = true,
+		})
+	end
+
+	local function fail_refresh_backoff(e)
+		require("mare_lib").fail(
+			"mcp.connect_failed",
+			("MCP %s: %s"):format(e.name, e.error or "OAuth token refresh temporarily failed")
+		)
+	end
+
+	local function record_refresh_backoff(e, retry_after_ms)
+		local n = (e.refresh_backoff_failures or 0) + 1
+		e.refresh_backoff_failures = n
+		local exp_ms = math.min(REFRESH_BACKOFF_BASE_MS * (2 ^ (n - 1)), REFRESH_BACKOFF_MAX_MS)
+		local wait_ms = exp_ms
+		if type(retry_after_ms) == "number" and retry_after_ms > 0 then
+			wait_ms = math.min(math.max(retry_after_ms, exp_ms), REFRESH_RETRY_AFTER_MAX_MS)
+		end
+		e.refresh_backoff_until = mare.task.clock() + wait_ms
+	end
+
+	local registered_detach = {}
+	local function detach_tools(e, old_client)
+		local map = old_client and registered_detach[e.name]
+		if not map then
+			return
+		end
+		for _, fn in pairs(map) do
+			fn(old_client)
+		end
+	end
+
+	local function classify_error(e, err)
+		if e and e.srv and e.srv.oauth then
+			if type(err) == "table" and type(err.code) == "string" then
+				local msg = mare.mcp.redact(tostring(err.message or err))
+				if err.code == "mcp.auth_required" then
+					return "needs_login", msg, nil
+				elseif err.code == "mcp.refresh_transient" then
+					local retry_after = type(err.data) == "table" and err.data.retry_after_ms or nil
+					return "refresh_transient", msg, retry_after
+				end
+				return "error", msg, nil
+			end
+			local msg = mare.mcp.redact(tostring(err))
+			if
+				msg:find("not logged in", 1, true)
+				or msg:find("401", 1, true)
+				or (e.srv.url and not mare.mcp.has_credentials(e.name, e.srv.url))
+			then
+				return "needs_login", msg, nil
+			end
+			return "error", msg, nil
+		end
+		local msg = mare.mcp.redact(tostring((type(err) == "table" and err.message) or err))
+		-- Non-OAuth HTTP servers (e.g. static bearer_token / headers) must stay in `error` on 401
+		-- so `/mcp` keeps Reconnect usable instead of entering OAuth-only `needs_login`.
+		if e and e.srv and not e.srv.url and (msg:find("not logged in", 1, true) or msg:find("401", 1, true)) then
+			return "needs_login", msg, nil
+		end
+		return "error", msg, nil
+	end
+
 	local function fail(e, err, quiet)
-		e.error = mare.mcp.redact(tostring(err))
-		e.state = (e.error:find("not logged in", 1, true) or e.error:find("401", 1, true)) and "needs_login" or "error"
+		local kind, msg, retry_after_ms = classify_error(e, err)
+		e.error = msg
+		if kind == "needs_login" then
+			clear_backoff(e)
+			e.state = "needs_login"
+		elseif kind == "refresh_transient" then
+			record_refresh_backoff(e, retry_after_ms)
+			e.state = "error"
+		else
+			e.state = "error"
+		end
 		ctx.bus:emit("mcp/error", { server = e.name, error = e.error })
 		mare.mcp.log(e.name, "error", e.error)
 		if not quiet and not e.told then
@@ -123,6 +214,35 @@ return function(D)
 			e.told = true
 			agent_notify(("MCP server %s is unavailable: %s"):format(e.name, e.error))
 		end
+	end
+
+	--- Unified error handler for OAuth requests and background refreshes on an MCP server:
+	--- transitions `needs_login` and transient OAuth refresh failures consistently and
+	--- disconnects the stale client so subsequent calls respect login / refresh backoff.
+	local function handle_request_error(e, err, quiet, client)
+		if not e or not e.srv or not e.srv.oauth then
+			return nil
+		end
+		if client ~= nil and e.client ~= nil and e.client ~= client then
+			return nil
+		end
+		local kind = classify_error(e, err)
+		if kind == "needs_login" then
+			fail(e, err, quiet)
+			disconnect(e)
+			return kind
+		elseif kind == "refresh_transient" then
+			if not (type(err) == "table" and type(err.data) == "table" and err.data.backoff_active) then
+				fail(e, err, quiet)
+				-- Detach still-current tool bindings before disconnecting so the tool pipeline
+				-- can implicitly reconnect once the backoff window expires (re-verifying the
+				-- tool definition fingerprint in `apply_tools` before dispatch).
+				detach_tools(e, client or e.client)
+				disconnect(e)
+			end
+			return kind
+		end
+		return nil
 	end
 
 	--- the client of a server, connecting on first use (non-direct tiers)
@@ -141,6 +261,9 @@ return function(D)
 			apply_prompts(e, {})
 			e.state, e.error = state, (state ~= "disabled") and why or nil
 			require("mare_lib").fail("mcp.connect_failed", ("MCP %s: %s"):format(name, why))
+		end
+		if in_refresh_backoff(e) then
+			fail_refresh_backoff(e)
 		end
 		-- while connecting, `e.client` exists before its tools are registered: wait for it
 		if e.client and not e.connecting then
@@ -195,12 +318,14 @@ return function(D)
 			end,
 			execute = function(a, t_ctx)
 				local timeout = e.srv.call_timeout_ms or cfg.call_timeout_ms
+				local req_client = nil
 				local cok, r = pcall(function()
 					local bstate, bwhy = blocked(e)
 					if bstate then
 						require("mare_lib").fail("mcp.connect_failed", ("MCP %s: %s"):format(e.name, bwhy))
 					end
 					local client = client_of(e.name, t_ctx and t_ctx.cancel)
+					req_client = client
 					if
 						source == nil
 						and e.registered[tname] == remove
@@ -236,6 +361,7 @@ return function(D)
 					})
 				end)
 				if not cok then
+					handle_request_error(e, r, true, req_client)
 					return { content = ("MCP %s: %s"):format(e.name, tostring(r)), is_error = true }
 				end
 				return { content = content_of(e.name, r), is_error = r.isError == true }
@@ -257,6 +383,17 @@ return function(D)
 				source, generation = client, e.list_generation
 			end
 		end
+		registered_detach[e.name] = registered_detach[e.name] or {}
+		registered_detach[e.name][tname] = function(old_client)
+			-- Detach if this registration still belongs to the disconnected client and has not
+			-- been superseded by a newer applied catalog (`e.list_generation == generation`).
+			-- Even if `tools/list_changed` bumped `old_client:tools_generation()` right before
+			-- a transient 429 refresh failure, `apply_tools` re-verifies the exact definition
+			-- fingerprint on reconnect before dispatch.
+			if source == old_client and e.registered[tname] == remove and e.list_generation == generation then
+				source, generation = nil, nil
+			end
+		end
 		-- The definition fingerprint preserves JSON array/object distinctions
 		-- (including empty arrays in schema defaults and enums).
 		e.registered_defs[tname] = mare.json.encode_strict(t)
@@ -269,6 +406,9 @@ return function(D)
 			e.registered_defs[tname] = nil
 			e.registered_stale[tname] = nil
 			e.registered_activate[tname] = nil
+			if registered_detach[e.name] then
+				registered_detach[e.name][tname] = nil
+			end
 			owned[tname] = nil
 			pcall(remove)
 		end
@@ -355,7 +495,11 @@ return function(D)
 				else
 					local rok, err = true, nil
 					if ev.type ~= "reconnected" then
-						rok, err = pcall(client.refresh, client)
+						if in_refresh_backoff(e) then
+							rok, err = false, refresh_backoff_error(e)
+						else
+							rok, err = pcall(client.refresh, client)
+						end
 					end
 					if rok then
 						local tools, generation = client:tools()
@@ -370,6 +514,9 @@ return function(D)
 						ctx.bus:emit("mcp/changed", { server = e.name })
 					else
 						mare.mcp.log(e.name, "warn", "refresh after " .. ev.type .. ": " .. tostring(err))
+						if e.client == client then
+							handle_request_error(e, err, true, client)
+						end
 					end
 				end
 			end
@@ -407,19 +554,28 @@ return function(D)
 		if caller_cancel and caller_cancel:is_cancelled() then
 			return false
 		end
+		if blocked(e) then
+			return false
+		end
+		if not e.client and e.srv.oauth and e.srv.url and not mare.mcp.has_credentials(name, e.srv.url) then
+			clear_backoff(e)
+			e.state, e.error = "needs_login", ("not logged in — run /mcp login %s"):format(name)
+			return false
+		end
+		if in_refresh_backoff(e) then
+			if claimed_guard then
+				claimed_guard:disarm()
+				e.connecting = false
+			end
+			e.state = "error"
+			return false
+		end
 		if e.client then
 			if claimed_guard then
 				claimed_guard:disarm()
 			end
 			e.connecting = false
 			return true
-		end
-		if blocked(e) then
-			return false
-		end
-		if e.srv.oauth and e.srv.url and not mare.mcp.has_credentials(name, e.srv.url) then
-			e.state, e.error = "needs_login", ("not logged in — run /mcp login %s"):format(name)
-			return false
 		end
 		local my_gen = (e.connect_gen or 0) + 1
 		e.connect_gen = my_gen
@@ -571,6 +727,7 @@ return function(D)
 				pcall(client.close, client)
 			end
 		end, "cleanup")
+		clear_backoff(e)
 		e.connecting, e.state, e.told = false, "connected", nil
 		completed = true
 		ctx.bus:emit("mcp/ready", { server = name, tools = direct })
@@ -607,6 +764,9 @@ return function(D)
 		register = register,
 		unregister = unregister,
 		fail = fail,
+		handle_request_error = handle_request_error,
 		disconnect = disconnect,
+		clear_backoff = clear_backoff,
+		in_refresh_backoff = in_refresh_backoff,
 	}
 end
