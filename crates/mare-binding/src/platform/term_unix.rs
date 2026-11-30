@@ -35,7 +35,7 @@ fn set_winsize(fd: RawFd, cols: u16, rows: u16) -> io::Result<()> {
 /// concurrently by another thread can inherit them (a held master keeps the terminal open:
 /// the child never sees the hangup).
 #[cfg(target_os = "linux")]
-fn open_pty(cols: u16, rows: u16) -> io::Result<(File, File)> {
+pub(crate) fn open_pty(cols: u16, rows: u16) -> io::Result<(File, File)> {
     let last = io::Error::last_os_error;
     unsafe {
         let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);

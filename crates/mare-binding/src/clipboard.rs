@@ -1,10 +1,14 @@
 //! `mare.clipboard.copy(text) -> {ok, method, error?, verified}`: one clipboard
 //! back end for `/copy`, overlays and selection copy (Apache-2.0); the order:
 //!
-//! 1. **SSH session** (`SSH_TTY` / `SSH_CONNECTION`): the native clipboard belongs to the remote
-//!    machine, so use tmux's clipboard (`tmux load-buffer -w -`) inside tmux, otherwise OSC 52.
-//! 2. **Local session**: the native clipboard (`arboard`) first; on WSL fall back to PowerShell's
-//!    `Set-Clipboard`; finally the terminal path (tmux, then OSC 52).
+//! 1. **SSH session** (`SSH_TTY` / `SSH_CONNECTION`, or live tmux session environment on
+//!    reattach): the native clipboard belongs to the remote machine, so use tmux's clipboard
+//!    (`tmux load-buffer -w -t <client> -`) inside tmux, otherwise OSC 52.
+//! 2. **Local WSL session**: bounded Windows clipboard (`powershell.exe Set-Clipboard`) first so
+//!    an unresponsive WSLg X11 display cannot stall copy; then bounded native clipboard
+//!    (`arboard`), finally the terminal path (tmux, then OSC 52).
+//! 3. **Local non-WSL session**: native clipboard (`arboard`) first, then the terminal path
+//!    (tmux, then OSC 52).
 //!
 //! Every copy detects afresh (a clipboard tool installed after startup is found). On Linux the
 //! `arboard` handle is kept until mare exits (X11 / some Wayland compositors serve the contents
@@ -25,6 +29,14 @@ pub const OSC52_MAX_RAW_BYTES: usize = 100_000;
 /// Maximum time a clipboard helper subprocess (`powershell.exe`, `tmux`) may run before being
 /// killed so copy can fall back to OSC 52 instead of hanging forever.
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Maximum time for bounded tmux environment/client metadata queries.
+const TMUX_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum time for native clipboard initialization (`arboard::Clipboard::new`) on WSL before
+/// timing out so an unresponsive WSLg X11 display cannot prevent fallback.
+#[cfg(target_os = "linux")]
+const WSL_NATIVE_INIT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Which path put the text on a clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +69,10 @@ pub struct CopyEnvironment {
 impl CopyEnvironment {
     pub fn detect() -> Self {
         let var = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-        Self { ssh: var("SSH_TTY") || var("SSH_CONNECTION"), wsl: is_wsl(), tmux: var("TMUX") || var("TMUX_PANE") }
+        let pane_ssh = var("SSH_TTY") || var("SSH_CONNECTION");
+        let tmux = var("TMUX") || var("TMUX_PANE");
+        let ssh = if tmux { detect_tmux_ssh(pane_ssh, TMUX_LOOKUP_TIMEOUT) } else { pane_ssh };
+        Self { ssh, wsl: is_wsl(), tmux }
     }
 }
 
@@ -81,24 +96,34 @@ pub fn copy_with(text: &str, env: CopyEnvironment, b: &Backends) -> Result<Metho
             }
         });
     }
-    let native_err = match (b.native)(text) {
-        Ok(()) => return Ok(Method::Native),
-        Err(e) => e,
+    let local_result = if env.wsl {
+        // Windows-first on WSL: avoid stalling on an unresponsive WSLg X11 display when
+        // the bounded Windows clipboard helper works.
+        match (b.wsl)(text) {
+            Ok(()) => Ok(Method::Wsl),
+            Err(wsl_err) => match (b.native)(text) {
+                Ok(()) => Ok(Method::Native),
+                Err(native_err) => Err(format!("WSL clipboard: {wsl_err}; native clipboard: {native_err}")),
+            },
+        }
+    } else {
+        match (b.native)(text) {
+            Ok(()) => Ok(Method::Native),
+            Err(native_err) => Err(format!("native clipboard: {native_err}")),
+        }
     };
-    if env.wsl {
-        let wsl_err = match (b.wsl)(text) {
-            Ok(()) => return Ok(Method::Wsl),
-            Err(e) => e,
-        };
-        return terminal_copy(text, env.tmux, b).map_err(|e| {
+    // Copy locally first so an X11 SelectionClear from a terminal write cannot race with
+    // arboard reusing its ownership window. In persistent tmux sessions, still forward to the
+    // active tmux client even when local copying succeeded (a local client may have reattached
+    // after SSH and cleared session-level SSH_CONNECTION while the SSH client remains attached).
+    let terminal_result = env.tmux.then(|| terminal_copy(text, true, b));
+    match local_result {
+        Ok(method) => Ok(method),
+        Err(local_err) => terminal_result.unwrap_or_else(|| terminal_copy(text, env.tmux, b)).map_err(|e| {
             let term = if env.tmux { "terminal" } else { "OSC 52" };
-            format!("native clipboard: {native_err}; WSL fallback: {wsl_err}; {term} fallback: {e}")
-        });
+            format!("{local_err}; {term} fallback: {e}")
+        }),
     }
-    terminal_copy(text, env.tmux, b).map_err(|e| {
-        let term = if env.tmux { "terminal" } else { "OSC 52" };
-        format!("native clipboard: {native_err}; {term} fallback: {e}")
-    })
 }
 
 /// Through the terminal, preferring tmux's own clipboard (no DCS passthrough needed).
@@ -134,6 +159,44 @@ fn is_wsl() -> bool {
 #[cfg(target_os = "linux")]
 static LEASE: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
 
+/// Linux (WSL): single-slot pending native clipboard initializer so an unresponsive WSLg X11
+/// display cannot block fallback or accumulate hung setup threads across retries.
+#[cfg(target_os = "linux")]
+type PendingNative = std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<arboard::Clipboard, String>>>>;
+
+#[cfg(target_os = "linux")]
+static WSL_NATIVE_SETUP: PendingNative = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+fn open_native_clipboard_with_timeout<T: Send + 'static>(
+    pending: &std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<T, String>>>>,
+    timeout: Duration,
+    open: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let mut slot = pending.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("mare-wsl-clipboard-init".into())
+            .spawn(move || {
+                let _ = tx.send(open());
+            })
+            .map_err(|e| format!("failed to start clipboard init: {e}"))?;
+        *slot = Some(rx);
+    }
+    let res = slot.as_ref().expect("setup channel initialized above").recv_timeout(timeout);
+    if !matches!(res, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+        *slot = None;
+    }
+    match res {
+        Ok(inner) => inner,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("native clipboard init timed out after {}ms", timeout.as_millis()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("native clipboard init exited unexpectedly".into()),
+    }
+}
+
 /// Read text when present; an incompatible or empty clipboard is not an error.
 pub fn read_text() -> anyhow::Result<Option<String>> {
     let mut clipboard = arboard::Clipboard::new()?;
@@ -144,16 +207,36 @@ pub fn read_text() -> anyhow::Result<Option<String>> {
     }
 }
 
-pub fn native_copy(text: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let _quiet = SuppressStderr::new();
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
+fn finish_native_copy(mut cb: arboard::Clipboard, text: &str) -> Result<(), String> {
     cb.set_text(text).map_err(|e| format!("failed to set clipboard text: {e}"))?;
     #[cfg(target_os = "linux")]
     {
         *LEASE.lock().unwrap_or_else(|p| p.into_inner()) = Some(cb);
     }
     Ok(())
+}
+
+pub fn native_copy(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let _quiet = SuppressStderr::new();
+    let cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
+    finish_native_copy(cb, text)
+}
+
+/// Bounded native clipboard path used exclusively on WSL so a stalled WSLg X11 display cannot
+/// prevent fallback to terminal / OSC 52.
+fn wsl_native_copy(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let cb = open_native_clipboard_with_timeout(&WSL_NATIVE_SETUP, WSL_NATIVE_INIT_TIMEOUT, || {
+            arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))
+        })?;
+        finish_native_copy(cb, text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        native_copy(text)
+    }
 }
 
 fn kill_child(child: &mut std::process::Child) {
@@ -301,25 +384,159 @@ fn tmux_output(args: &[&str]) -> Result<String, String> {
     command_output_with_timeout("tmux", args, SUBPROCESS_TIMEOUT)
 }
 
-/// tmux forwards clipboard writes to the outer terminal only with `set-clipboard` on and the `Ms`
-/// capability.
-pub fn tmux_ready(
+/// Resolve the tmux session ID for the current pane (bounded).
+fn current_tmux_session(timeout: Duration) -> Result<String, String> {
+    let pane = std::env::var("TMUX_PANE").ok().filter(|v| !v.is_empty());
+    let out = match pane.as_deref() {
+        Some(pane) => {
+            command_output_with_timeout("tmux", &["display-message", "-p", "-t", pane, "#{session_id}"], timeout)?
+        }
+        None => command_output_with_timeout("tmux", &["display-message", "-p", "#{session_id}"], timeout)?,
+    };
+    let session = out.trim();
+    if session.is_empty() {
+        return Err("tmux returned empty session id".into());
+    }
+    Ok(session.to_string())
+}
+
+/// Interpret `tmux show-environment` output for SSH attachment state.
+///
+/// Tmux updates its session environment (`update-environment`) when a client attaches or
+/// reattaches, whereas the pane process's own environment stays frozen from spawn time.
+/// - Any non-empty `SSH_CONNECTION`, `SSH_TTY`, or `SSH_CLIENT` entry means an SSH client attached.
+/// - Explicit removal (`-SSH_CONNECTION`, `-SSH_TTY`, `-SSH_CLIENT`, or empty value) with no active
+///   SSH entry means a non-SSH client attached.
+/// - When tmux does not report any SSH keys, fall back to the pane's environment.
+fn parse_tmux_ssh_env(output: &str, pane_ssh: bool) -> bool {
+    const SSH_KEYS: &[&str] = &["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"];
+    let mut saw_cleared = false;
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if let Some(removed) = line.strip_prefix('-') {
+            if SSH_KEYS.contains(&removed) {
+                saw_cleared = true;
+            }
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && SSH_KEYS.contains(&key)
+        {
+            if !val.is_empty() {
+                return true;
+            }
+            saw_cleared = true;
+        }
+    }
+    if saw_cleared { false } else { pane_ssh }
+}
+
+/// Bounded lookup of live SSH attachment state in the current tmux session.
+fn detect_tmux_ssh(pane_ssh: bool, timeout: Duration) -> bool {
+    let env_out = match current_tmux_session(timeout) {
+        Ok(session) => command_output_with_timeout("tmux", &["show-environment", "-t", &session], timeout),
+        Err(_) => command_output_with_timeout("tmux", &["show-environment"], timeout),
+    };
+    match env_out {
+        Ok(out) => parse_tmux_ssh_env(&out, pane_ssh),
+        Err(_) => pane_ssh,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TmuxClient {
+    activity: u64,
+    focused: bool,
+    name: String,
+}
+
+/// Parse `tmux list-clients -t <session> -F "#{client_activity}\t#{client_flags}\t#{client_name}"`
+/// and deterministically select the target client:
+/// 1. Single attached client → target that client.
+/// 2. Multiple clients with a uniquely focused client → target that focused client.
+/// 3. Multiple clients with a strictly most recently active candidate → target that client.
+/// 4. Tie among multiple candidates → return a deterministic ambiguity error so callers fall back
+///    to OSC 52 rather than guessing an arbitrary client.
+fn select_tmux_client(list_clients_output: &str) -> Result<String, String> {
+    let clients: Vec<TmuxClient> = list_clients_output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let activity = parts.next()?.trim().parse::<u64>().ok()?;
+            let flags = parts.next()?.trim();
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let focused = flags.split(',').any(|flag| flag.trim() == "focused");
+            Some(TmuxClient { activity, focused, name: name.to_string() })
+        })
+        .collect();
+
+    if clients.is_empty() {
+        return Err("tmux clipboard forwarding is unavailable: no attached client".into());
+    }
+    if clients.len() == 1 {
+        return Ok(clients[0].name.clone());
+    }
+
+    let focused: Vec<&TmuxClient> = clients.iter().filter(|c| c.focused).collect();
+    if focused.len() == 1 {
+        return Ok(focused[0].name.clone());
+    }
+
+    let candidates: Vec<&TmuxClient> = if focused.len() > 1 { focused } else { clients.iter().collect() };
+    let max_activity = candidates.iter().map(|c| c.activity).max().unwrap_or(0);
+    let mut top: Vec<&str> =
+        candidates.iter().filter(|c| c.activity == max_activity).map(|c| c.name.as_str()).collect();
+    if top.len() == 1 {
+        return Ok(top[0].to_string());
+    }
+    top.sort_unstable();
+    Err(format!("tmux clipboard target is ambiguous across multiple attached clients ({})", top.join(", ")))
+}
+
+fn tmux_client_has_ms(show_messages_output: &str) -> bool {
+    show_messages_output.lines().any(|line| {
+        !line.contains("Ms: [missing]")
+            && line.split_once("Ms: (string) ").is_some_and(|(_, seq)| !seq.trim().is_empty())
+    })
+}
+
+/// Resolve and verify the target tmux client for clipboard forwarding (`set-clipboard` enabled,
+/// unambiguous attached client in the current session, and `Ms` capability present).
+pub fn tmux_clipboard_target(
     set_clipboard: Result<String, String>,
-    info: impl FnOnce() -> Result<String, String>,
-) -> Result<(), String> {
+    list_clients: impl FnOnce() -> Result<String, String>,
+    client_info: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
     if set_clipboard?.trim() == "off" {
         return Err("tmux clipboard forwarding is disabled (set -g set-clipboard on)".into());
     }
-    if info()?.lines().any(|l| l.contains("Ms: [missing]")) {
+    let client = select_tmux_client(&list_clients()?)?;
+    let info = client_info(&client)?;
+    if !tmux_client_has_ms(&info) {
         return Err("tmux clipboard forwarding is unavailable: missing Ms capability".into());
     }
-    Ok(())
+    Ok(client)
 }
 
-/// `tmux load-buffer -w -`: a tmux paste buffer plus the outer terminal's clipboard.
+/// `tmux load-buffer -w -t <client> -`: a tmux paste buffer plus the resolved attached client's
+/// outer terminal clipboard.
 pub fn tmux_copy(text: &str) -> Result<(), String> {
-    tmux_ready(tmux_output(&["show-options", "-gv", "set-clipboard"]), || tmux_output(&["info"]))?;
-    pipe_to("tmux", &["load-buffer", "-w", "-"], text)
+    let client = tmux_clipboard_target(
+        tmux_output(&["show-options", "-gv", "set-clipboard"]),
+        || {
+            let session = current_tmux_session(TMUX_LOOKUP_TIMEOUT)?;
+            command_output_with_timeout(
+                "tmux",
+                &["list-clients", "-t", &session, "-F", "#{client_activity}\t#{client_flags}\t#{client_name}"],
+                TMUX_LOOKUP_TIMEOUT,
+            )
+        },
+        |client| command_output_with_timeout("tmux", &["show-messages", "-T", "-t", client], TMUX_LOOKUP_TIMEOUT),
+    )?;
+    pipe_to("tmux", &["load-buffer", "-w", "-t", &client, "-"], text)
 }
 
 /// OSC 52 sequence, tmux-wrapped when asked; over the cap → error.
@@ -444,11 +661,9 @@ pub fn copy(text: &str, ui: &UiShared) -> Result<Method, String> {
             return copy_with(text, env, &Backends { native: &off, wsl: &slow_wsl, tmux: &off, osc52: &osc });
         }
     }
-    copy_with(
-        text,
-        CopyEnvironment::detect(),
-        &Backends { native: &native_copy, wsl: &wsl_copy, tmux: &tmux_copy, osc52: &osc },
-    )
+    let env = CopyEnvironment::detect();
+    let native: &dyn Fn(&str) -> Result<(), String> = if env.wsl { &wsl_native_copy } else { &native_copy };
+    copy_with(text, env, &Backends { native, wsl: &wsl_copy, tmux: &tmux_copy, osc52: &osc })
 }
 
 pub fn install(lua: &Lua, mare: &Table, ui: Arc<UiShared>) -> mlua::Result<()> {
@@ -496,6 +711,151 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// Re-exec the test binary in an isolated child process with explicit env overrides so tests
+    /// never mutate process-global environment variables in parallel `cargo test` runs.
+    #[cfg(unix)]
+    fn run_in_isolated_child(test_name: &str, child_marker: &str, set: &[(&str, &str)], remove: &[&str]) {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env(child_marker, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0);
+        for &k in remove {
+            cmd.env_remove(k);
+        }
+        for &(k, v) in set {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().unwrap();
+        let output = wait_child_with_timeout(child, test_name, None, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("isolated child test {test_name} did not finish: {e}"));
+        assert!(
+            output.status.success(),
+            "isolated child test {test_name} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "isolated child test {test_name} did not execute"
+        );
+    }
+
+    #[cfg(unix)]
+    struct TmuxServerGuard(String);
+
+    #[cfg(unix)]
+    impl Drop for TmuxServerGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux").args(["-L", &self.0, "kill-server"]).status();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct ChildGuard(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct StalledX11Server {
+        display_num: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl StalledX11Server {
+        fn start() -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let mut bound = None;
+            for display_num in 200u16..400u16 {
+                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 6000 + display_num)) {
+                    bound = Some((display_num, listener));
+                    break;
+                }
+            }
+            let (display_num, listener) = bound.expect("bind free X11 display TCP port");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let mut held = Vec::new();
+                while !stop_flag.load(Ordering::Acquire) {
+                    let Ok((stream, _)) = listener.accept() else { break };
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    held.push(stream);
+                }
+                drop(held);
+            });
+            Self { display_num, stop, handle: Some(handle) }
+        }
+
+        fn display(&self) -> String {
+            format!("127.0.0.1:{}", self.display_num)
+        }
+
+        fn shutdown(mut self) {
+            self.stop_and_join();
+        }
+
+        fn stop_and_join(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.stop.store(true, Ordering::Release);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", 6000 + self.display_num));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for StalledX11Server {
+        fn drop(&mut self) {
+            self.stop_and_join();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_nonblocking_pty() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::AsRawFd;
+        let (master, slave) = crate::platform::open_pty(80, 24).expect("open_pty failed");
+        // SAFETY: `master` is a valid owned FD returned by `crate::platform::open_pty`.
+        unsafe {
+            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+            assert!(flags >= 0 && libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) == 0);
+        }
+        (master, slave)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drain_pty(file: &mut std::fs::File, wait_ms: u64) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while Instant::now() < deadline {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
     struct Fake {
         calls: RefCell<Vec<&'static str>>,
     }
@@ -527,16 +887,23 @@ mod tests {
     }
 
     #[test]
-    fn local_prefers_native_then_wsl_then_the_terminal() {
+    fn local_prefers_windows_first_on_wsl_and_native_otherwise() {
         let local = CopyEnvironment::default();
         assert_eq!(run(local, &["native", "osc52"]), (Ok(Method::Native), vec!["native"]));
         assert_eq!(run(local, &["osc52"]), (Ok(Method::Osc52), vec!["native", "osc52"]));
+        // Persistent tmux session forwards to tmux even when local native succeeds
+        let local_tmux = CopyEnvironment { tmux: true, ..local };
+        assert_eq!(run(local_tmux, &["native", "tmux", "osc52"]), (Ok(Method::Native), vec!["native", "tmux"]));
         let wsl = CopyEnvironment { wsl: true, ..local };
-        assert_eq!(run(wsl, &["wsl", "osc52"]), (Ok(Method::Wsl), vec!["native", "wsl"]));
+        assert_eq!(run(wsl, &["wsl", "native", "osc52"]), (Ok(Method::Wsl), vec!["wsl"]));
+        assert_eq!(run(wsl, &["native", "osc52"]), (Ok(Method::Native), vec!["wsl", "native"]));
         let (r, calls) = run(CopyEnvironment { tmux: true, ..wsl }, &[]);
-        assert_eq!(calls, vec!["native", "wsl", "tmux", "osc52"]);
+        assert_eq!(calls, vec!["wsl", "native", "tmux", "osc52"]);
         let e = r.unwrap_err();
-        assert!(e.contains("native clipboard") && e.contains("WSL fallback") && e.contains("terminal fallback"), "{e}");
+        assert!(
+            e.contains("WSL clipboard") && e.contains("native clipboard") && e.contains("terminal fallback"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -549,9 +916,24 @@ mod tests {
 
     #[test]
     fn tmux_readiness_needs_set_clipboard_and_ms() {
-        assert!(tmux_ready(Ok("on\n".into()), || Ok("Ms: [present]".into())).is_ok());
-        assert!(tmux_ready(Ok("off\n".into()), || Ok(String::new())).unwrap_err().contains("set-clipboard"));
-        assert!(tmux_ready(Ok("external".into()), || Ok("  Ms: [missing]".into())).unwrap_err().contains("Ms"));
+        let single_client = || Ok("100\tattached\t/dev/pts/1\n".into());
+        assert_eq!(
+            tmux_clipboard_target(Ok("on\n".into()), single_client, |_| Ok(
+                " 192: Ms: (string) \\033]52;%p1%s;%p2%s\\a\n".into()
+            ),)
+            .as_deref(),
+            Ok("/dev/pts/1")
+        );
+        assert!(
+            tmux_clipboard_target(Ok("off\n".into()), single_client, |_| Ok(String::new()))
+                .unwrap_err()
+                .contains("set-clipboard")
+        );
+        assert!(
+            tmux_clipboard_target(Ok("external".into()), single_client, |_| Ok("  Ms: [missing]".into()))
+                .unwrap_err()
+                .contains("Ms")
+        );
     }
 
     #[cfg(unix)]
@@ -577,5 +959,443 @@ mod tests {
 
         let out_err = command_output_with_timeout("sh", &["-c", "sleep 30"], Duration::from_millis(80)).unwrap_err();
         assert!(out_err.contains("timed out"), "{out_err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_copy_reaches_windows_backend_when_x11_display_stalls() {
+        const CHILD: &str = "MARE_TEST_CLIP_WSL_X11_STALL";
+        if std::env::var_os(CHILD).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let wsl = |_: &str| -> Result<(), String> { Ok(()) };
+                let tmux = |_: &str| -> Result<(), String> { Err("no tmux".into()) };
+                let osc52 = |_: &str| -> Result<(), String> { Err("no osc52".into()) };
+                let env = CopyEnvironment { ssh: false, wsl: true, tmux: false };
+                let res = copy_with(
+                    "hello",
+                    env,
+                    &Backends { native: &wsl_native_copy, wsl: &wsl, tmux: &tmux, osc52: &osc52 },
+                );
+                let _ = tx.send(res);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            assert_eq!(result, Ok(Ok(Method::Wsl)), "WSL copy stalled on unresponsive X11 DISPLAY");
+            worker.join().unwrap();
+            return;
+        }
+        let server = StalledX11Server::start();
+        let display = server.display();
+        run_in_isolated_child(
+            "clipboard::tests::wsl_copy_reaches_windows_backend_when_x11_display_stalls",
+            CHILD,
+            &[("DISPLAY", &display)],
+            &["WAYLAND_DISPLAY"],
+        );
+        server.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_reattach_to_tmux_routes_clipboard_away_from_host_native() {
+        const CHILD: &str = "MARE_TEST_CLIP_SSH_REATTACH";
+        if std::env::var_os(CHILD).is_some() {
+            let detected = CopyEnvironment::detect();
+            let (method, calls) = run(detected, &["native", "tmux", "osc52"]);
+            assert!(detected.tmux, "should detect tmux: {detected:?}");
+            assert!(detected.ssh, "should detect SSH from live tmux session env: {detected:?}");
+            assert_eq!(method, Ok(Method::Tmux), "should route to tmux instead of host native: calls={calls:?}");
+            assert!(!calls.contains(&"native"), "must not touch host native clipboard: calls={calls:?}");
+            return;
+        }
+        if which::which("tmux").is_err() {
+            return;
+        }
+        let sock = format!("mare-clip-repro-{}", std::process::id());
+        let _server = TmuxServerGuard(sock.clone());
+        let status = std::process::Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("SSH_TTY")
+            .env_remove("SSH_CONNECTION")
+            .args(["-L", &sock, "-f", "/dev/null", "new-session", "-d", "-s", "s", "sleep 30"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to start isolated tmux server");
+
+        let info_out = std::process::Command::new("tmux")
+            .args(["-L", &sock, "display-message", "-p", "-t", "s", "#{socket_path},#{pid},0 #{pane_id}"])
+            .output()
+            .unwrap();
+        assert!(info_out.status.success());
+        let info = String::from_utf8(info_out.stdout).unwrap();
+        let (tmux_env, pane_id) = info.trim().split_once(' ').expect("socket and pane id");
+
+        // Simulate SSH reattach updating tmux's session environment while pane env remains stale.
+        let upd = std::process::Command::new("tmux")
+            .args(["-L", &sock, "set-environment", "-t", "s", "SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22"])
+            .status()
+            .unwrap();
+        assert!(upd.success());
+
+        run_in_isolated_child(
+            "clipboard::tests::ssh_reattach_to_tmux_routes_clipboard_away_from_host_native",
+            CHILD,
+            &[("TMUX", tmux_env), ("TMUX_PANE", pane_id)],
+            &["SSH_TTY", "SSH_CONNECTION"],
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_copy_falls_back_to_terminal_when_wsl_fails_and_x11_stalls() {
+        const CHILD: &str = "MARE_TEST_CLIP_WSL_FALLBACK_X11_STALL";
+        if std::env::var_os(CHILD).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let wsl = |_: &str| -> Result<(), String> { Err("powershell unavailable".into()) };
+                let tmux = |_: &str| -> Result<(), String> { Err("no tmux".into()) };
+                let osc52 = |_: &str| -> Result<(), String> { Ok(()) };
+                let env = CopyEnvironment { ssh: false, wsl: true, tmux: false };
+                let res = copy_with(
+                    "hello",
+                    env,
+                    &Backends { native: &wsl_native_copy, wsl: &wsl, tmux: &tmux, osc52: &osc52 },
+                );
+                let _ = tx.send(res);
+            });
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            assert_eq!(result, Ok(Ok(Method::Osc52)), "WSL native init timeout should allow OSC 52 fallback");
+            worker.join().unwrap();
+            return;
+        }
+        let server = StalledX11Server::start();
+        let display = server.display();
+        run_in_isolated_child(
+            "clipboard::tests::wsl_copy_falls_back_to_terminal_when_wsl_fails_and_x11_stalls",
+            CHILD,
+            &[("DISPLAY", &display)],
+            &["WAYLAND_DISPLAY"],
+        );
+        server.shutdown();
+    }
+
+    #[test]
+    fn parse_tmux_ssh_env_tracks_reattach_and_local_return() {
+        // Local pane, SSH client attached -> true
+        assert!(parse_tmux_ssh_env("-DISPLAY\nSSH_CONNECTION=10.0.0.1 1 10.0.0.2 22\n", false));
+        assert!(parse_tmux_ssh_env("SSH_TTY=/dev/pts/3\n", false));
+        // SSH pane, local client reattached -> false
+        assert!(!parse_tmux_ssh_env("-SSH_CONNECTION\nDISPLAY=:0\n", true));
+        // Unrelated env preserves pane state
+        assert!(parse_tmux_ssh_env("DISPLAY=:0\n", true));
+        assert!(!parse_tmux_ssh_env("DISPLAY=:0\n", false));
+    }
+
+    #[test]
+    fn tmux_client_selection_is_deterministic_and_falls_back_when_ambiguous() {
+        // No attached clients
+        assert!(select_tmux_client("").unwrap_err().contains("no attached client"));
+
+        // Single attached client
+        assert_eq!(select_tmux_client("100\tattached,UTF-8\t/dev/pts/1\n").unwrap(), "/dev/pts/1");
+
+        // Uniquely focused client wins even if another client has newer activity
+        let focused_wins = "200\tattached\t/dev/pts/1\n100\tattached,focused\t/dev/pts/2\n";
+        assert_eq!(select_tmux_client(focused_wins).unwrap(), "/dev/pts/2");
+
+        // No focused client: strictly most recently active wins
+        let recent_wins = "100\tattached\t/dev/pts/1\n250\tattached\t/dev/pts/9\n";
+        assert_eq!(select_tmux_client(recent_wins).unwrap(), "/dev/pts/9");
+
+        // Tied focus + tied activity: deterministic ambiguity error regardless of input order
+        let tied_a = "200\tattached\t/dev/pts/9\n200\tattached\t/dev/pts/2\n";
+        let tied_b = "200\tattached\t/dev/pts/2\n200\tattached\t/dev/pts/9\n";
+        let err_a = select_tmux_client(tied_a).unwrap_err();
+        let err_b = select_tmux_client(tied_b).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert!(err_a.contains("ambiguous") && err_a.contains("/dev/pts/2, /dev/pts/9"), "{err_a}");
+
+        // End-to-end target resolution checks set-clipboard, client selection, and Ms capability
+        let target = tmux_clipboard_target(
+            Ok("on\n".into()),
+            || Ok(recent_wins.into()),
+            |client| {
+                assert_eq!(client, "/dev/pts/9");
+                Ok(" 192: Ms: (string) \\033]52;%p1%s;%p2%s\\a\n".into())
+            },
+        );
+        assert_eq!(target.as_deref(), Ok("/dev/pts/9"));
+
+        let missing_ms = tmux_clipboard_target(
+            Ok("external\n".into()),
+            || Ok("100\tattached\t/dev/pts/1\n".into()),
+            |_| Ok(" 192: Ms: [missing]\n".into()),
+        );
+        assert!(missing_ms.unwrap_err().contains("Ms"));
+
+        // Ambiguous tmux target falls back deterministically to OSC 52 via copy_with
+        let env = CopyEnvironment { ssh: true, wsl: false, tmux: true };
+        let native = |_: &str| -> Result<(), String> { panic!("SSH copy must not call native") };
+        let wsl = |_: &str| -> Result<(), String> { panic!("SSH copy must not call wsl") };
+        let tmux = |_: &str| -> Result<(), String> {
+            tmux_clipboard_target(Ok("on".into()), || Ok(tied_a.into()), |_| Ok(String::new())).map(|_| ())
+        };
+        let osc52 = |_: &str| -> Result<(), String> { Ok(()) };
+        assert_eq!(
+            copy_with("hello", env, &Backends { native: &native, wsl: &wsl, tmux: &tmux, osc52: &osc52 }),
+            Ok(Method::Osc52)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tmux_copy_targets_attached_client_in_current_session() {
+        use base64::Engine;
+
+        const CHILD: &str = "MARE_TEST_CLIP_TMUX_SINGLE_CLIENT";
+        const PAYLOAD: &str = "copied-via-ssh";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(tmux_copy(PAYLOAD), Ok(()), "tmux_copy should succeed targeting the attached client");
+            return;
+        }
+        if which::which("tmux").is_err() {
+            return;
+        }
+        let sock = format!("mare-clip-client-{}", std::process::id());
+        let _server = TmuxServerGuard(sock.clone());
+
+        let (mut master_file, slave_file) = open_nonblocking_pty();
+
+        let status = std::process::Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", &sock, "-f", "/dev/null", "new-session", "-d", "-s", "s", "sleep 30"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to start isolated tmux server");
+
+        let _client_proc = ChildGuard(
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env("TERM", "xterm-256color")
+                .args(["-L", &sock, "attach-session", "-t", "s"])
+                .stdin(slave_file.try_clone().unwrap())
+                .stdout(slave_file.try_clone().unwrap())
+                .stderr(slave_file)
+                .spawn()
+                .unwrap(),
+        );
+
+        let mut attached = false;
+        for _ in 0..30 {
+            let out =
+                std::process::Command::new("tmux").args(["-L", &sock, "list-clients", "-t", "s"]).output().unwrap();
+            if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                attached = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(attached, "tmux client did not attach in time");
+        let _ = drain_pty(&mut master_file, 150);
+
+        let info_out = std::process::Command::new("tmux")
+            .args(["-L", &sock, "display-message", "-p", "-t", "s", "#{socket_path},#{pid},0 #{pane_id}"])
+            .output()
+            .unwrap();
+        assert!(info_out.status.success());
+        let info = String::from_utf8(info_out.stdout).unwrap();
+        let (tmux_env, pane_id) = info.trim().split_once(' ').expect("socket and pane id");
+
+        run_in_isolated_child(
+            "clipboard::tests::tmux_copy_targets_attached_client_in_current_session",
+            CHILD,
+            &[("TMUX", tmux_env), ("TMUX_PANE", pane_id)],
+            &[],
+        );
+
+        let pty_bytes = drain_pty(&mut master_file, 250);
+        let buf_out = std::process::Command::new("tmux").args(["-L", &sock, "show-buffer"]).output().unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&buf_out.stdout), PAYLOAD);
+        let want_b64 = base64::engine::general_purpose::STANDARD.encode(PAYLOAD.as_bytes());
+        let want_seq = format!("\x1b]52;;{want_b64}\x07");
+        let pty_text = String::from_utf8_lossy(&pty_bytes);
+        assert!(
+            pty_text.contains(&want_seq),
+            "attached client PTY did not receive forwarded OSC 52 ({want_seq:?}); got {pty_text:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_client_tmux_forwards_to_active_ssh_client_even_after_local_reattach() {
+        use base64::Engine;
+
+        const CHILD: &str = "MARE_TEST_CLIP_TMUX_MULTI_CLIENT";
+        const PAYLOAD: &str = "multi-client-copy";
+        if std::env::var_os(CHILD).is_some() {
+            let detected = CopyEnvironment::detect();
+            assert!(detected.tmux && !detected.ssh, "local reattach cleared session SSH env: {detected:?}");
+            let ok_native = |_: &str| -> Result<(), String> { Ok(()) };
+            let fail_wsl = |_: &str| -> Result<(), String> { Err("no wsl".into()) };
+            let fail_osc = |_: &str| -> Result<(), String> { Err("no osc52".into()) };
+            let res = copy_with(
+                PAYLOAD,
+                detected,
+                &Backends { native: &ok_native, wsl: &fail_wsl, tmux: &tmux_copy, osc52: &fail_osc },
+            );
+            assert_eq!(res, Ok(Method::Native));
+            return;
+        }
+        if which::which("tmux").is_err() {
+            return;
+        }
+        let sock = format!("mare-clip-multi-{}", std::process::id());
+        let _server = TmuxServerGuard(sock.clone());
+
+        let status = std::process::Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("SSH_TTY")
+            .env_remove("SSH_CONNECTION")
+            .args(["-L", &sock, "-f", "/dev/null", "new-session", "-d", "-s", "s", "sleep 30"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to start isolated tmux server");
+
+        let list_clients = || -> String {
+            let out = std::process::Command::new("tmux")
+                .args([
+                    "-L",
+                    &sock,
+                    "list-clients",
+                    "-t",
+                    "s",
+                    "-F",
+                    "#{client_activity}\t#{client_flags}\t#{client_name}",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "list-clients failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        let (mut ssh_master, ssh_slave) = open_nonblocking_pty();
+        let _ssh_client = ChildGuard(
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env("TERM", "xterm-256color")
+                .env("SSH_CONNECTION", "10.0.0.1 50000 10.0.0.2 22")
+                .args(["-L", &sock, "attach-session", "-t", "s"])
+                .stdin(ssh_slave.try_clone().unwrap())
+                .stdout(ssh_slave.try_clone().unwrap())
+                .stderr(ssh_slave)
+                .spawn()
+                .unwrap(),
+        );
+
+        let mut ssh_client_name = None;
+        for _ in 0..40 {
+            let clients = list_clients();
+            if let Ok(name) = select_tmux_client(&clients) {
+                ssh_client_name = Some(name);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ssh_client_name = ssh_client_name.expect("SSH tmux client did not attach in time");
+
+        let (mut local_master, local_slave) = open_nonblocking_pty();
+        let _local_client = ChildGuard(
+            std::process::Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env_remove("SSH_TTY")
+                .env_remove("SSH_CONNECTION")
+                .env("TERM", "xterm-256color")
+                .args(["-L", &sock, "attach-session", "-t", "s"])
+                .stdin(local_slave.try_clone().unwrap())
+                .stdout(local_slave.try_clone().unwrap())
+                .stderr(local_slave)
+                .spawn()
+                .unwrap(),
+        );
+
+        let mut both_attached = false;
+        for _ in 0..40 {
+            let clients = list_clients();
+            if clients.lines().count() == 2 {
+                both_attached = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(both_attached, "both SSH and local tmux clients must be attached: {}", list_clients());
+
+        // Simulate local reattach clearing session SSH_CONNECTION while SSH client stays attached
+        // and becomes the active target client (verified explicitly via `select_tmux_client`).
+        let clear = std::process::Command::new("tmux")
+            .args(["-L", &sock, "set-environment", "-t", "s", "-r", "SSH_CONNECTION"])
+            .status()
+            .unwrap();
+        assert!(clear.success());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut active_selected = Err("not yet checked".to_string());
+        while Instant::now() < deadline {
+            let _ = ssh_master.write_all(b"\x1b[I");
+            let _ = ssh_master.flush();
+            let clients = list_clients();
+            let selected = select_tmux_client(&clients);
+            if selected.as_deref() == Ok(ssh_client_name.as_str()) {
+                active_selected = selected;
+                break;
+            }
+            active_selected = selected;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            active_selected.as_deref(),
+            Ok(ssh_client_name.as_str()),
+            "SSH client ({ssh_client_name}) must be selected as active target before copying; clients={}",
+            list_clients()
+        );
+        let _ = drain_pty(&mut ssh_master, 150);
+        let _ = drain_pty(&mut local_master, 150);
+
+        let info_out = std::process::Command::new("tmux")
+            .args(["-L", &sock, "display-message", "-p", "-t", "s", "#{socket_path},#{pid},0 #{pane_id}"])
+            .output()
+            .unwrap();
+        assert!(info_out.status.success());
+        let info = String::from_utf8(info_out.stdout).unwrap();
+        let (tmux_env, pane_id) = info.trim().split_once(' ').expect("socket and pane id");
+
+        run_in_isolated_child(
+            "clipboard::tests::multi_client_tmux_forwards_to_active_ssh_client_even_after_local_reattach",
+            CHILD,
+            &[("TMUX", tmux_env), ("TMUX_PANE", pane_id)],
+            &["SSH_TTY", "SSH_CONNECTION"],
+        );
+
+        let ssh_bytes = drain_pty(&mut ssh_master, 250);
+        let local_bytes = drain_pty(&mut local_master, 150);
+
+        let want_b64 = base64::engine::general_purpose::STANDARD.encode(PAYLOAD.as_bytes());
+        let want_seq = format!("\x1b]52;;{want_b64}\x07");
+        let ssh_text = String::from_utf8_lossy(&ssh_bytes);
+        let local_text = String::from_utf8_lossy(&local_bytes);
+        assert!(
+            ssh_text.contains(&want_seq),
+            "active SSH client PTY did not receive forwarded OSC 52 ({want_seq:?}); got {ssh_text:?}"
+        );
+        assert!(
+            !local_text.contains(&want_seq),
+            "inactive local client PTY should not receive the SSH client's OSC 52: {local_text:?}"
+        );
     }
 }
