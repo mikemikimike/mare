@@ -12,6 +12,8 @@
 //!   ([`crate::ptybridge`]: raw output back, framed input + resizes in);
 
 use std::io::{Read, Write};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -37,16 +39,102 @@ const MAX_WRITE: usize = 16 * 1024;
 
 use mare_shared::lua::rt_err;
 
+#[cfg(test)]
+static ACTIVE_PTY_WRITERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ACTIVE_PTY_TERMINALS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn active_writer_count() -> usize {
+    ACTIVE_PTY_WRITERS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn active_terminal_count() -> usize {
+    ACTIVE_PTY_TERMINALS.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+struct DeferredConptyClose {
+    writer_closed: Option<std::sync::mpsc::Receiver<()>>,
+    term: Option<Mutex<Terminal>>,
+}
+
+#[cfg(windows)]
+impl Drop for DeferredConptyClose {
+    fn drop(&mut self) {
+        // Per Microsoft ConPTY guidance (matching `can1357/oh-my-pi` `crates/natives/src/pty.rs:1455-1484`):
+        // wait for `mare-pty-writer` to drop the real ConPTY input handle before calling
+        // `ClosePseudoConsole` (bounded so a stuck write cannot deadlock teardown).
+        if let Some(rx) = self.writer_closed.take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        drop(self.term.take());
+        #[cfg(test)]
+        ACTIVE_PTY_TERMINALS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct NativePty {
+    /// input for the writer thread: a program that isn't reading fills the terminal's
+    /// input queue, and a blocking write must never stall the (single-threaded) runtime.
+    writer: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    /// Wrapped in `Mutex` so `NativePty` (and `Arc<Pty>`) remains `Sync + Send` on Windows.
+    #[cfg(windows)]
+    writer_closed: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    term: Option<Mutex<Terminal>>,
+}
+
+impl NativePty {
+    fn new(
+        writer: std::sync::mpsc::SyncSender<Vec<u8>>,
+        #[cfg(windows)] writer_closed: std::sync::mpsc::Receiver<()>,
+        term: Terminal,
+    ) -> Self {
+        #[cfg(test)]
+        ACTIVE_PTY_TERMINALS.fetch_add(1, Ordering::AcqRel);
+        Self {
+            writer: Some(writer),
+            #[cfg(windows)]
+            writer_closed: Mutex::new(Some(writer_closed)),
+            term: Some(Mutex::new(term)),
+        }
+    }
+
+    fn writer(&self) -> &std::sync::mpsc::SyncSender<Vec<u8>> {
+        self.writer.as_ref().expect("NativePty writer present before drop")
+    }
+
+    fn term(&self) -> &Mutex<Terminal> {
+        self.term.as_ref().expect("NativePty terminal present before drop")
+    }
+}
+
+impl Drop for NativePty {
+    fn drop(&mut self) {
+        // Close the input channel first so `mare-pty-writer` exits `input.recv()` and drops `w`.
+        self.writer.take();
+        let term = self.term.take();
+        #[cfg(windows)]
+        {
+            // Move potentially blocking `ClosePseudoConsole` teardown off the async executor thread.
+            let writer_closed = self.writer_closed.get_mut().ok().and_then(Option::take);
+            let deferred = DeferredConptyClose { writer_closed, term };
+            let _ = std::thread::Builder::new().name("mare-pty-close".into()).spawn(move || drop(deferred));
+        }
+        #[cfg(not(windows))]
+        {
+            drop(term);
+            #[cfg(test)]
+            ACTIVE_PTY_TERMINALS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 enum Inner {
     /// a terminal mare created and started itself ([`Terminal`]: contained from the first
     /// instruction — session + PDEATHSIG on Unix, a job on Windows)
-    Native {
-        term: Mutex<Terminal>,
-        /// input for the writer thread: a program that isn't reading fills the terminal's
-        /// input queue, and a blocking write must never stall the (single-threaded) runtime
-        ///
-        writer: std::sync::mpsc::SyncSender<Vec<u8>>,
-    },
+    Native(NativePty),
     /// sandbox runner owning the ConPTY: frames to its stdin, terminal output from its stdout
     Bridged { input: mpsc::Sender<Vec<u8>>, child: Box<Mutex<tokio::process::Child>>, pid: Option<u32> },
 }
@@ -57,13 +145,19 @@ pub struct Pty {
     /// policy + network proxy: live as long as the terminal
     _sandbox: Option<Prepared>,
     /// the terminal's whole tree ends with this object, the host or mare: closing
-    /// the terminal only hangs up its foreground group
-    _tree: super::trees::Tree,
+    /// the terminal only hangs up its foreground group (`None` when owned by `job::start_pty`)
+    _tree: Option<super::trees::Tree>,
     lease: lease::Lease,
     filter: Mutex<mare_shared::ansi::StreamFilter>,
     view: Mutex<view::View>,
     view_enabled: bool,
     closed: Arc<AtomicBool>,
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 /// Validate pseudo-terminal dimensions before spawning or resizing.
@@ -84,7 +178,8 @@ impl Pty {
             return Err(rt_err("PTY_INPUT_LIMIT: write exceeds 16384 bytes"));
         }
         match &self.inner {
-            Inner::Native { writer, .. } => writer
+            Inner::Native(native) => native
+                .writer()
                 .try_send(data.to_vec())
                 .map_err(|_| rt_err("PTY_INPUT_UNAVAILABLE: terminal closed or input queue full")),
             Inner::Bridged { input, .. } => input
@@ -97,7 +192,7 @@ impl Pty {
     pub fn resize(&self, cols: u16, rows: u16) -> mlua::Result<()> {
         validate_size(cols, rows)?;
         match &self.inner {
-            Inner::Native { term, .. } => term.lock().unwrap().resize(cols, rows).map_err(rt_err),
+            Inner::Native(native) => native.term().lock().unwrap().resize(cols, rows).map_err(rt_err),
             Inner::Bridged { input, .. } => input
                 .try_send(crate::ptybridge::encode_resize(cols, rows))
                 .map_err(|_| rt_err("PTY_INPUT_UNAVAILABLE: terminal closed or input queue full")),
@@ -107,7 +202,7 @@ impl Pty {
     /// Exit code once the process ended.
     pub fn try_wait(&self) -> mlua::Result<Option<u32>> {
         match &self.inner {
-            Inner::Native { term, .. } => term.lock().unwrap().try_wait().map_err(rt_err),
+            Inner::Native(native) => native.term().lock().unwrap().try_wait().map_err(rt_err),
             Inner::Bridged { child, .. } => {
                 Ok(child.lock().unwrap().try_wait().map_err(rt_err)?.map(|s| s.code().unwrap_or(1) as u32))
             }
@@ -137,11 +232,11 @@ impl Pty {
     pub fn kill(&self) -> mlua::Result<()> {
         self.closed.store(true, Ordering::Release);
         match &self.inner {
-            Inner::Native { term, .. } => {
+            Inner::Native(native) => {
                 // the pty child leads its own session/group: kill the session leader first so it
                 // cannot fork another job-control child between session enumeration and death,
                 // then signal the whole session/group.
-                let mut t = term.lock().unwrap();
+                let mut t = native.term().lock().unwrap();
                 let pid = t.pid();
                 let res = t.kill().map_err(rt_err);
                 platform::signal_tree(Some(pid), platform::Signal::Kill);
@@ -158,7 +253,7 @@ impl Pty {
 
     fn foreground(&self, lua: &Lua) -> mlua::Result<Option<Table>> {
         let value = match &self.inner {
-            Inner::Native { term, .. } => term.lock().unwrap().foreground().map_err(rt_err)?,
+            Inner::Native(native) => native.term().lock().unwrap().foreground().map_err(rt_err)?,
             Inner::Bridged { .. } => None,
         };
         value
@@ -174,7 +269,7 @@ impl Pty {
     /// Child process ID when known.
     pub fn pid(&self) -> Option<u32> {
         match &self.inner {
-            Inner::Native { term, .. } => Some(term.lock().unwrap().pid()),
+            Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
             Inner::Bridged { pid, .. } => *pid,
         }
     }
@@ -182,8 +277,8 @@ impl Pty {
     /// Wait until the underlying process has an exit status recorded (Unix native PTY).
     async fn wait_exit(&self) {
         #[cfg(unix)]
-        if let Inner::Native { term, .. } = &self.inner {
-            let mut rx = term.lock().unwrap().exit_watcher();
+        if let Inner::Native(native) = &self.inner {
+            let mut rx = native.term().lock().unwrap().exit_watcher();
             let _ = rx.wait_for(|v| v.is_some()).await;
         }
     }
@@ -219,11 +314,6 @@ impl Pty {
         }
     }
 
-    /// Prepared sandbox handle for this terminal, if confined.
-    pub(crate) fn sandbox_prepared(&self) -> Option<&Prepared> {
-        self._sandbox.as_ref()
-    }
-
     /// Spawn a PTY process directly from an explicit sandbox [`super::ossandbox::Policy`].
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_confined(
@@ -256,7 +346,8 @@ impl Pty {
         Self::spawn_from_spec(&s, sandbox, owner, lease::Lease::unmanaged())
     }
 
-    /// Spawn a PTY process for `mare.proc.start({ tty = true, ... })`.
+    /// Spawn a PTY process for `mare.proc.start({ tty = true, ... })`, returning the process tree
+    /// separately so `Job` can release PTY I/O handles on exit while retaining sandbox/status state.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_for_job(
         prog: &str,
@@ -267,10 +358,9 @@ impl Pty {
         clear_env: bool,
         cols: u16,
         rows: u16,
-        sandbox: Option<Prepared>,
+        sandbox: Option<&Prepared>,
         owner: Option<super::trees::Owner>,
-        lease: lease::Lease,
-    ) -> mlua::Result<Self> {
+    ) -> mlua::Result<(Self, super::trees::Tree)> {
         validate_size(cols, rows)?;
         let s = Spec {
             cmd: prog.to_string(),
@@ -285,31 +375,35 @@ impl Pty {
             scrollback_lines: 2000,
             emulate: false,
         };
-        Self::spawn_from_spec(&s, sandbox, owner, lease)
-    }
-
-    pub(crate) fn register_lease(&self, lua: &Lua) {
-        self.lease.register(lua);
-    }
-
-    pub(crate) fn check_lease(&self, lua: &Lua) -> mlua::Result<()> {
-        self.lease.check(lua)
+        Self::spawn_parts(&s, sandbox, owner, lease::Lease::unmanaged())
     }
 
     fn spawn_from_spec(
         s: &Spec,
         sandbox: Option<Prepared>,
         owner: Option<super::trees::Owner>,
-        mut lease: lease::Lease,
+        lease: lease::Lease,
     ) -> mlua::Result<Self> {
+        let (mut pty, tree) = Self::spawn_parts(s, sandbox.as_ref(), owner, lease)?;
+        pty._sandbox = sandbox;
+        pty._tree = Some(tree);
+        Ok(pty)
+    }
+
+    fn spawn_parts(
+        s: &Spec,
+        sandbox: Option<&Prepared>,
+        owner: Option<super::trees::Owner>,
+        mut lease: lease::Lease,
+    ) -> mlua::Result<(Self, super::trees::Tree)> {
         let mut view = view::View::new(s.rows, s.cols)?;
         view.limits(s.buffer_bytes, s.scrollback_lines);
         let (tx, rx, closed) = output::channel();
-        let (inner, _tree) = match &sandbox {
+        let (inner, tree) = match sandbox {
             None => {
                 let inner = spawn_native(s, &s.cmd, &s.args, &[], None, tx, None)?;
                 let pid = match &inner {
-                    Inner::Native { term, .. } => Some(term.lock().unwrap().pid()),
+                    Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
                     Inner::Bridged { pid, .. } => *pid,
                 };
                 (inner, super::trees::Tree::new(pid, owner))
@@ -329,7 +423,7 @@ impl Pty {
                     let restrict = pre_exec_restrict(&w)?;
                     let inner = spawn_native(s, &w.prog, &w.args, &w.env, restrict, tx, Some(p))?;
                     let pid = match &inner {
-                        Inner::Native { term, .. } => Some(term.lock().unwrap().pid()),
+                        Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
                         Inner::Bridged { pid, .. } => *pid,
                     };
                     (inner, super::trees::Tree::new(pid, owner))
@@ -337,21 +431,24 @@ impl Pty {
             },
         };
         let pid = match &inner {
-            Inner::Native { term, .. } => Some(term.lock().unwrap().pid()),
+            Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
             Inner::Bridged { pid, .. } => *pid,
         };
         lease.publish(pid);
-        Ok(Self {
-            inner,
-            rx: AsyncMutex::new(rx),
-            _sandbox: sandbox,
-            _tree,
-            lease,
-            filter: Mutex::new(mare_shared::ansi::StreamFilter::new(false)),
-            view: Mutex::new(view),
-            view_enabled: s.emulate,
-            closed,
-        })
+        Ok((
+            Self {
+                inner,
+                rx: AsyncMutex::new(rx),
+                _sandbox: None,
+                _tree: None,
+                lease,
+                filter: Mutex::new(mare_shared::ansi::StreamFilter::new(false)),
+                view: Mutex::new(view),
+                view_enabled: s.emulate,
+                closed,
+            },
+            tree,
+        ))
     }
 }
 
@@ -372,8 +469,8 @@ impl UserData for Pty {
             let protected_pgid = opts.as_ref().map(|t| t.get::<Option<u32>>("protected_pgid")).transpose()?.flatten();
             this.lease.check(lua)?;
             match &this.inner {
-                Inner::Native { term, .. } => {
-                    term.lock().unwrap().signal_foreground(&signal, protected_pgid).map_err(rt_err)
+                Inner::Native(native) => {
+                    native.term().lock().unwrap().signal_foreground(&signal, protected_pgid).map_err(rt_err)
                 }
                 Inner::Bridged { .. } => Err(rt_err("PTY_SIGNAL_UNSUPPORTED: foreground signalling unavailable")),
             }
@@ -448,7 +545,7 @@ impl UserData for Pty {
         });
         m.add_method("exit_status", |lua, this, ()| {
             let value = match &this.inner {
-                Inner::Native { term, .. } => term.lock().unwrap().exit_status().map_err(rt_err)?,
+                Inner::Native(native) => native.term().lock().unwrap().exit_status().map_err(rt_err)?,
                 Inner::Bridged { child, .. } => child.lock().unwrap().try_wait().map_err(rt_err)?.map(|s| {
                     #[cfg(unix)]
                     {
@@ -589,6 +686,10 @@ fn spawn_native(
         return Err(rt_err(e));
     }
     let (writer, input) = std::sync::mpsc::sync_channel::<Vec<u8>>(QUEUE_CHUNKS);
+    #[cfg(windows)]
+    let (writer_closed_tx, writer_closed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    #[cfg(test)]
+    ACTIVE_PTY_WRITERS.fetch_add(1, Ordering::AcqRel);
     let writer_thread = spawn_pty_worker("mare-pty-writer", move || {
         // ends when the terminal is dropped (sender gone) or the program closed it
         while let Ok(data) = input.recv() {
@@ -596,8 +697,15 @@ fn spawn_native(
                 break;
             }
         }
+        drop(w);
+        #[cfg(test)]
+        ACTIVE_PTY_WRITERS.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(windows)]
+        let _ = writer_closed_tx.send(());
     });
     if let Err(e) = writer_thread {
+        #[cfg(test)]
+        ACTIVE_PTY_WRITERS.fetch_sub(1, Ordering::AcqRel);
         stop_failed_terminal(&mut term);
         return Err(rt_err(e));
     }
@@ -620,7 +728,12 @@ fn spawn_native(
         stop_failed_terminal(&mut term);
         return Err(rt_err(e));
     }
-    Ok(Inner::Native { term: Mutex::new(term), writer })
+    Ok(Inner::Native(NativePty::new(
+        writer,
+        #[cfg(windows)]
+        writer_closed_rx,
+        term,
+    )))
 }
 
 /// The Windows sandbox runner in PTY mode, on pipes: it owns the ConPTY.
@@ -791,7 +904,7 @@ mod windows_tests {
             inner,
             rx: AsyncMutex::new(rx),
             _sandbox: None,
-            _tree: crate::trees::Tree::new(None, None),
+            _tree: Some(crate::trees::Tree::new(None, None)),
             lease: lease::Lease::prepare(&lua).unwrap(),
             filter: Mutex::new(mare_shared::ansi::StreamFilter::new(false)),
             view: Mutex::new(view::View::new(24, 80).unwrap()),

@@ -368,7 +368,7 @@ struct State {
 
 enum Input {
     Pipe(AsyncMutex<Option<ChildStdin>>),
-    Pty(Arc<super::pty::Pty>),
+    Pty(Arc<Mutex<Option<Arc<super::pty::Pty>>>>),
 }
 
 pub struct Job {
@@ -380,8 +380,7 @@ pub struct Job {
     /// sandbox + network proxy: must live as long as the job (the proxy is the only reachable
     /// endpoint for filtered network; dropping it fails closed and loses denial records)
     sandbox: Option<super::ossandbox::Prepared>,
-    /// Policy fence and generation check for persistent writable stdin pipe jobs (PTY jobs hold
-    /// their own lease inside `Pty`).
+    /// Policy fence and generation check for persistent writable stdin and PTY jobs.
     lease: Option<super::pty::lease::Lease>,
 }
 
@@ -389,10 +388,15 @@ impl Drop for Job {
     fn drop(&mut self) {
         // a job nobody holds any more can't be read or stopped: end it
         if self.state.lock().unwrap().exit.is_none() {
-            if let Input::Pty(pty) = &self.input {
-                let _ = pty.kill();
+            match &self.input {
+                Input::Pipe(_) => platform::signal_tree(self.pid, Signal::Kill),
+                Input::Pty(slot) => {
+                    if let Some(pty) = slot.lock().unwrap().take() {
+                        let _ = pty.kill();
+                        platform::signal_tree(self.pid, Signal::Kill);
+                    }
+                }
             }
-            platform::signal_tree(self.pid, Signal::Kill);
         }
     }
 }
@@ -406,11 +410,15 @@ fn stream_arg(s: Option<String>) -> Option<Stream> {
 }
 
 impl Job {
-    fn sandbox_prepared(&self) -> Option<&super::ossandbox::Prepared> {
+    fn pty(&self) -> Option<Arc<super::pty::Pty>> {
         match &self.input {
-            Input::Pipe(_) => self.sandbox.as_ref(),
-            Input::Pty(pty) => pty.sandbox_prepared(),
+            Input::Pipe(_) => None,
+            Input::Pty(slot) => slot.lock().unwrap().clone(),
         }
+    }
+
+    fn sandbox_prepared(&self) -> Option<&super::ossandbox::Prepared> {
+        self.sandbox.as_ref()
     }
 
     fn status(&self, lua: &Lua) -> mlua::Result<Table> {
@@ -537,7 +545,7 @@ impl UserData for Job {
             // registered while it lasts: a second Ctrl+C SIGKILLs the tree at once
             let _stopping = super::stopping::Guard::new(this.pid);
             if interrupt {
-                if let Input::Pty(pty) = &this.input {
+                if let Some(pty) = this.pty() {
                     let _ = pty.write(b"\x03");
                 }
                 platform::signal_tree(this.pid, Signal::Int);
@@ -551,7 +559,7 @@ impl UserData for Job {
             platform::signal_tree(this.pid, Signal::Term);
             let mut exited = wait_exit(grace).await;
             if !exited || crate::platform::tree_alive(this.pid) {
-                if let Input::Pty(pty) = &this.input {
+                if let Some(pty) = this.pty() {
                     let _ = pty.kill();
                 }
                 platform::signal_tree(this.pid, Signal::Kill);
@@ -574,7 +582,7 @@ impl UserData for Job {
         });
         // kill(signal?) — the whole process group; status turns "exited" once it really stopped
         m.add_method("kill", |_, this, sig: Option<String>| {
-            if let Input::Pty(pty) = &this.input
+            if let Some(pty) = this.pty()
                 && matches!(sig.as_deref(), Some("KILL"))
             {
                 let _ = pty.kill();
@@ -589,11 +597,11 @@ impl UserData for Job {
             if this.state.lock().unwrap().exit.is_some() {
                 return Err(rt_err("process has exited"));
             }
+            if let Some(lease) = &this.lease {
+                lease.check(&lua)?;
+            }
             match &this.input {
                 Input::Pipe(stdin) => {
-                    if let Some(lease) = &this.lease {
-                        lease.check(&lua)?;
-                    }
                     let mut g = stdin.lock().await;
                     let bytes = data.as_bytes();
                     if !bytes.is_empty() || !close_stdin {
@@ -608,8 +616,10 @@ impl UserData for Job {
                     }
                     Ok(())
                 }
-                Input::Pty(pty) => {
-                    pty.check_lease(&lua)?;
+                Input::Pty(slot) => {
+                    let Some(pty) = slot.lock().unwrap().clone() else {
+                        return Err(rt_err("process has exited"));
+                    };
                     if close_stdin {
                         return Err(rt_err("cannot close stdin on a PTY job"));
                     }
@@ -932,12 +942,12 @@ fn start_pty(
     spill_prefix: Option<&str>,
     cols: u16,
     rows: u16,
-    lease: super::pty::lease::Lease,
+    mut lease: super::pty::lease::Lease,
 ) -> mlua::Result<Job> {
     let cwd_str = o.cwd.clone().unwrap_or_else(|| default_cwd.to_string());
     let prepared = super::ossandbox::Prepared::new(lua, &o.sandbox, std::path::Path::new(&cwd_str))?;
     let spill = open_spill(lua, spill, spill_prefix, prepared.as_ref())?;
-    let pty = Arc::new(super::pty::Pty::spawn_for_job(
+    let (pty, tree) = super::pty::Pty::spawn_for_job(
         &o.cmd,
         &o.args,
         &cwd_str,
@@ -946,15 +956,17 @@ fn start_pty(
         o.clear_env,
         cols,
         rows,
-        prepared,
+        prepared.as_ref(),
         Some(super::trees::Owner::of(lua)),
-        lease,
-    )?);
-    pty.register_lease(lua);
+    )?;
+    let pid = pty.pid();
+    lease.publish(pid);
+    lease.register(lua);
     if let Some(inp) = input {
         pty.write(&inp.as_bytes())?;
     }
-    let pid = pty.pid();
+    let pty = Arc::new(pty);
+    let pty_slot = Arc::new(Mutex::new(Some(pty.clone())));
     let state = Arc::new(Mutex::new(State {
         ring: Ring::new(cap),
         cursor: 0,
@@ -965,7 +977,8 @@ fn start_pty(
     }));
     let (tx, rx) = watch::channel(false);
     let st = state.clone();
-    let pty_task = pty.clone();
+    let pty_task = pty;
+    let pty_slot_task = pty_slot.clone();
     tokio::spawn(async move {
         let mut spill = spill.map(tokio::fs::File::from_std);
         let mut od = super::outdecode::StreamDecoder::new();
@@ -989,14 +1002,27 @@ fn start_pty(
             let _ = f.flush().await;
         }
         let exit_code = pty_task.wait_exit_after_eof(|| false).await;
+        // Release PTY input channel, writer thread, and master handles after output drain and
+        // exit observation while keeping the retained Job's output, status, and sandbox metadata.
+        pty_slot_task.lock().unwrap().take();
+        drop(pty_task);
         {
             let mut g = st.lock().unwrap();
             g.exit = Some(Exit { code: exit_code, signal: None });
             g.ended = Some(Instant::now());
         }
         let _ = tx.send(true);
+        wait_tree_empty(tree).await;
     });
-    Ok(Job { pid, started: Instant::now(), state, exited: rx, input: Input::Pty(pty), sandbox: None, lease: None })
+    Ok(Job {
+        pid,
+        started: Instant::now(),
+        state,
+        exited: rx,
+        input: Input::Pty(pty_slot),
+        sandbox: prepared,
+        lease: Some(lease),
+    })
 }
 
 pub fn install(lua: &Lua, mare: &Table, cwd: String) -> mlua::Result<()> {
@@ -1403,5 +1429,167 @@ mod tests {
         assert_eq!((pg_next, pg_drop), (11, 2));
         // Invalid raw byte start is preserved verbatim.
         assert_eq!(ring8.read(1, 10, None), (b"\x80a".to_vec(), 3, 0));
+    }
+
+    #[tokio::test]
+    async fn retained_finished_pty_jobs_release_master_handles_and_writer_threads() {
+        #[cfg(target_os = "linux")]
+        use mare_shared::test_support::{count_proc_threads, count_ptmx_fds};
+
+        let lua = Lua::new();
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let base_active_writers = crate::pty::active_writer_count();
+        let base_active_terms = crate::pty::active_terminal_count();
+        #[cfg(target_os = "linux")]
+        let base_writers = count_proc_threads("mare-pty-writer");
+        #[cfg(target_os = "linux")]
+        let base_ptmx = count_ptmx_fds();
+
+        // 1) Start a live PTY job first and verify all counters positively observe its active
+        //    writer thread and master handle before it exits.
+        let live_opts = lua.create_table().unwrap();
+        #[cfg(unix)]
+        let (live_cmd, live_args) = ("sh", vec!["-c", "echo LIVE_READY; IFS= read -r _"]);
+        #[cfg(windows)]
+        let (live_cmd, live_args) = ("cmd", vec!["/c", "echo LIVE_READY & ping -n 30 127.0.0.1 >NUL"]);
+        live_opts.set("cmd", live_cmd).unwrap();
+        live_opts.set("args", live_args).unwrap();
+        live_opts.set("tty", true).unwrap();
+        let live_job = start(&lua, &live_opts, &cwd).unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = {
+                let st = live_job.state.lock().unwrap();
+                String::from_utf8_lossy(&st.ring.read(0, 1024, None).0).into_owned()
+            };
+            if text.contains("LIVE_READY") {
+                break;
+            }
+            assert!(Instant::now() < ready_deadline, "live PTY job never became ready: {text:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(live_job.pty().is_some(), "live PTY job must hold its Pty handle while running");
+        assert!(
+            crate::pty::active_writer_count() > base_active_writers,
+            "active writer counter must observe live PTY writer thread"
+        );
+        assert!(
+            crate::pty::active_terminal_count() > base_active_terms,
+            "active terminal counter must observe live PTY master handle"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                count_proc_threads("mare-pty-writer") > base_writers,
+                "Linux /proc thread counter must observe live mare-pty-writer thread"
+            );
+            assert!(count_ptmx_fds() > base_ptmx, "Linux /proc fd counter must observe live PTY master FDs");
+        }
+        #[cfg(unix)]
+        live_job.pty().unwrap().write(b"\n").unwrap();
+        #[cfg(windows)]
+        live_job.pty().unwrap().kill().unwrap();
+        let mut live_exited = live_job.exited.clone();
+        tokio::time::timeout(Duration::from_secs(5), live_exited.wait_for(|v| *v))
+            .await
+            .expect("live PTY job should exit promptly")
+            .unwrap();
+
+        // 2) Run repeated finite foreground TTY jobs and retain all completed Job handles.
+        let mut retained = vec![live_job];
+        for i in 0..5 {
+            let opts = lua.create_table().unwrap();
+            #[cfg(unix)]
+            let (cmd, args) = ("sh", vec!["-c".to_string(), format!("echo done-{i}")]);
+            #[cfg(windows)]
+            let (cmd, args) = ("cmd", vec!["/c".to_string(), format!("echo done-{i}")]);
+            opts.set("cmd", cmd).unwrap();
+            opts.set("args", args).unwrap();
+            opts.set("tty", true).unwrap();
+            let job = start(&lua, &opts, &cwd).unwrap();
+            let mut exited = job.exited.clone();
+            tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|v| *v))
+                .await
+                .expect("PTY job should exit promptly")
+                .unwrap();
+            retained.push(job);
+        }
+
+        // All completed jobs are still retained: PTY handles are released, while output, status,
+        // and post-exit write rejection remain available.
+        assert!(retained[0].pty().is_none(), "live probe job should have released its Pty handle after exit");
+        for (i, job) in retained.iter().skip(1).enumerate() {
+            assert!(job.pty().is_none(), "job {i} should have released its Pty handle after exit");
+            let st = job.state.lock().unwrap();
+            assert_eq!(st.exit.as_ref().and_then(|e| e.code), Some(0));
+            let text = String::from_utf8_lossy(&st.ring.read(0, 1024, None).0).into_owned();
+            assert!(text.contains(&format!("done-{i}")), "job {i} missing output: {text:?}");
+        }
+
+        // Verify Lua methods (`status`, `read`, `read_at`, `tail`, `write`) still work on a retained finished job.
+        let first_done = retained.remove(1);
+        lua.globals().set("finished_job", lua.create_userdata(first_done).unwrap()).unwrap();
+        let (state_str, code, read_text, read_at_text, tail_text, write_ok, write_err): (
+            String,
+            i32,
+            String,
+            String,
+            String,
+            bool,
+            String,
+        ) = lua
+            .load(
+                r#"
+                local st = finished_job:status()
+                local at = finished_job:read_at(0, { max_bytes = 1024 })
+                local tail = finished_job:tail(1024)
+                local r = finished_job:read({ max_bytes = 1024 })
+                local ok, err = pcall(function() return finished_job:write("late\n") end)
+                return st.state, st.code, r.text, at.text, tail, ok, tostring(err)
+            "#,
+            )
+            .eval_async()
+            .await
+            .unwrap();
+        assert_eq!(state_str, "exited");
+        assert_eq!(code, 0);
+        assert!(read_text.contains("done-0"), "{read_text:?}");
+        assert!(read_at_text.contains("done-0"), "{read_at_text:?}");
+        assert!(tail_text.contains("done-0"), "{tail_text:?}");
+        assert!(!write_ok && write_err.contains("process has exited"), "{write_err}");
+
+        // Wait for writer threads and master/ConPTY handles to return to pre-spawn baseline while
+        // all completed Job records are still retained in `retained` and `finished_job`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let active_writers = crate::pty::active_writer_count();
+            let active_terms = crate::pty::active_terminal_count();
+            #[cfg(target_os = "linux")]
+            let os_clean = {
+                let writers = count_proc_threads("mare-pty-writer");
+                let ptmx = count_ptmx_fds();
+                writers <= base_writers && ptmx <= base_ptmx
+            };
+            #[cfg(not(target_os = "linux"))]
+            let os_clean = true;
+            if active_writers <= base_active_writers && active_terms <= base_active_terms && os_clean {
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            assert!(
+                Instant::now() < deadline,
+                "retained finished PTY jobs leaked resources: active_writers {base_active_writers}->{active_writers}, active_terms {base_active_terms}->{active_terms}, mare-pty-writer threads {base_writers}->{}, ptmx fds {base_ptmx}->{}",
+                count_proc_threads("mare-pty-writer"),
+                count_ptmx_fds()
+            );
+            #[cfg(not(target_os = "linux"))]
+            assert!(
+                Instant::now() < deadline,
+                "retained finished PTY jobs leaked resources: active_writers {base_active_writers}->{active_writers}, active_terms {base_active_terms}->{active_terms}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(retained);
     }
 }

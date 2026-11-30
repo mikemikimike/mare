@@ -82,7 +82,8 @@ async fn pty_foreground_signal_rejects_shell_kill_and_stops_foreground_command()
     let p: mlua::AnyUserData = lua.globals().get("p").unwrap();
     let p = p.borrow::<Pty>().unwrap();
     assert!(p.foreground(&lua).unwrap().is_some());
-    if let Inner::Native { term, .. } = &p.inner {
+    if let Inner::Native(native) = &p.inner {
+        let term = native.term();
         assert!(term.lock().unwrap().signal_foreground("SIGKILL", None).is_err());
         assert!(term.lock().unwrap().signal_foreground("NOT_A_SIGNAL", None).is_err());
         term.lock().unwrap().signal_foreground("SIGTERM", None).unwrap();
@@ -260,4 +261,35 @@ async fn proc_start_interactive_tty_and_stdin_jobs_are_policy_fenced_and_reject_
     .exec_async()
     .await
     .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finished_confined_tty_job_retains_sandbox_report_after_pty_release() {
+    let lua = setup();
+    let backend = crate::ossandbox::backend();
+    if matches!(backend, crate::ossandbox::Backend::None) {
+        return;
+    }
+    let level: String = lua
+        .load(
+            r#"
+        local j = mare.proc.start({
+            cmd = 'sh',
+            args = { '-c', 'echo sandboxed-tty' },
+            tty = true,
+            sandbox = { level = 'read-only', network = false, accept_partial = { 'fs_protect', 'fs_read', 'fs_write', 'net_block', 'unix_socket' } },
+        })
+        local st = j:wait({ timeout_ms = 5000 })
+        assert(st.state == 'exited', 'expected exited, got: ' .. tostring(st.state))
+        local r = j:read({ max_bytes = 1024 })
+        assert(r.text:find('sandboxed-tty', 1, true), 'missing output: ' .. tostring(r.text))
+        local sb = assert(j:sandbox(), 'sandbox report must remain available after PTY release')
+        return sb.level
+    "#,
+        )
+        .eval_async()
+        .await
+        .unwrap();
+    assert_eq!(level, "read-only");
 }
