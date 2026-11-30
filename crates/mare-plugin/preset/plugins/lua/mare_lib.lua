@@ -241,6 +241,33 @@ function M.strip_markdown_code_spans(text, strip_unquoted)
 	return table.concat(out)
 end
 
+local COMPACTION_SUMMARY_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
+local COMPACTION_SUMMARY_SUFFIX = "\n</summary>"
+
+function M.compaction_summary_wrap(text)
+	return COMPACTION_SUMMARY_PREFIX .. text .. COMPACTION_SUMMARY_SUFFIX
+end
+
+function M.compaction_summary_messages(preserved, summary, details, method, remote)
+	local out = {}
+	for _, message in ipairs(preserved or {}) do
+		local copy = table.copy(message)
+		copy.preserved = true
+		out[#out + 1] = copy
+	end
+	out[#out + 1] = {
+		role = "user",
+		compaction = true,
+		summary = summary,
+		details = details,
+		method = method,
+		remote = remote,
+		content = { { type = "text", text = M.compaction_summary_wrap(summary) } },
+	}
+	return out
+end
+
 --- Generate a deterministic tool-call ID, advancing the sequence past collisions.
 function M.next_hashed_call_id(seen, seed, hex_len, seq)
 	while true do
@@ -602,6 +629,27 @@ function M.copy_deep(t)
 		return mare.json.array(o)
 	end
 	return o
+end
+
+--- Compare persisted state values recursively without changing table identity semantics.
+function M.same_state(a, b)
+	if type(a) ~= type(b) then
+		return false
+	end
+	if type(a) ~= "table" then
+		return a == b
+	end
+	for k, v in pairs(a) do
+		if not M.same_state(v, b[k]) then
+			return false
+		end
+	end
+	for k in pairs(b) do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
 end
 
 --- Compare JSON-shaped values without expanding an entire history on the Lua stack.

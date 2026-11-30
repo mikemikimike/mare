@@ -71,6 +71,18 @@ function M.trim_end(text) end
 ---@return string
 function M.strip_markdown_code_spans(text, strip_unquoted) end
 
+---@param text string
+---@return string
+function M.compaction_summary_wrap(text) end
+
+---@param preserved table[]|nil
+---@param summary string
+---@param details any
+---@param method any
+---@param remote any
+---@return table[]
+function M.compaction_summary_messages(preserved, summary, details, method, remote) end
+
 ---@param left table[]
 ---@param right table[]
 ---@return boolean
@@ -263,6 +275,12 @@ function M.lazy(loader) end
 ---@return fun(): T ensure
 ---@return T proxy
 function M.lazy_group(target, methods, loader, opts) end
+
+--- Compare persisted state values recursively without changing table identity semantics.
+---@param a any
+---@param b any
+---@return boolean
+function M.same_state(a, b) end
 
 --- Compare JSON-shaped values without recursively expanding an entire history.
 ---@param left any
