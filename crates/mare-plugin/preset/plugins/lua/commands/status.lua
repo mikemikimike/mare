@@ -151,5 +151,10 @@ return function(ctx)
 			})
 		end
 	end
-	ui.overlay("Status", ui.Lines(lines))
+	local node = ui.Lines(lines)
+	local headless_client = (mare.mode == "rpc" or mare.mode == "acp") and not (ui.connected and ui.connected())
+	if not headless_client then
+		ui.overlay("Status", node)
+	end
+	return ui.render_text(node, 100)
 end

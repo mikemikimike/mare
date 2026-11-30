@@ -797,6 +797,15 @@ return {
 			return handle_or_err
 		end
 
+		local function completed_tool_content(res)
+			local text = res.text or ""
+			if res.truncated == true then
+				local note = "[output truncated: max output tokens reached]"
+				return text ~= "" and (text .. "\n\n" .. note) or note
+			end
+			return text
+		end
+
 		local function notify_completion(id, label, res, err)
 			if not svc.agent then
 				return
@@ -1133,7 +1142,7 @@ return {
 						}
 					end
 					return {
-						content = res.text or "",
+						content = completed_tool_content(res),
 						details = {
 							subagent_id = session_id,
 							name = info and info.name or nil,
@@ -1216,7 +1225,7 @@ return {
 						details = res,
 					}
 				end
-				return { content = res.text or "", details = res }
+				return { content = completed_tool_content(res), details = res }
 			end,
 		})
 

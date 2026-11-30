@@ -2,6 +2,7 @@
 -- layer); loaded on the first /model. Runs in the commands plugin's env.
 return function(ctx, args)
 	local llm = ctx:get("llm")
+	local headless_client = (mare.mode == "rpc" or mare.mode == "acp") and not (ui.connected and ui.connected())
 	local filter = nil
 	if args ~= "" then
 		-- Resolve through the single shared llm setter: exact ref, alias, or unambiguous bare id
@@ -10,16 +11,15 @@ return function(ctx, args)
 		local target = llm.alias_target and llm:alias_target(args)
 		local ok, res = pcall(llm.set_model, llm, args)
 		if ok and res then
-			if target and target ~= args then
-				ui.notify(("Model: %s (alias %s)"):format(res.ref, args))
-			else
-				ui.notify("Model: " .. res.ref)
-			end
-			return
+			local msg = (target and target ~= args) and ("Model: %s (alias %s)"):format(res.ref, args)
+				or ("Model: " .. res.ref)
+			ui.notify(msg)
+			return msg
 		end
 		local err = type(res) == "table" and res.message or tostring(res)
 		if
-			err:find("ambiguous model", 1, true)
+			headless_client
+			or err:find("ambiguous model", 1, true)
 			or args:find("/", 1, true)
 			or not err:find("unknown model", 1, true)
 		then
@@ -37,7 +37,7 @@ return function(ctx, args)
 	end
 	-- only providers with credentials are offered; the rest are one group marked
 	-- "needs login"
-	local function build_picker_items(cur)
+	local function sorted_models()
 		local list = llm:models()
 		local usable = {}
 		local function can_use(prov)
@@ -61,6 +61,29 @@ return function(ctx, args)
 			end
 			return a.id < b.id
 		end)
+		return list, can_use
+	end
+	if headless_client then
+		local cur = llm:current()
+		local list, can_use = sorted_models()
+		local out = { "Current model: " .. (cur and cur.ref or "none") }
+		local shown = {}
+		for _, m in ipairs(list) do
+			if can_use(m.provider) then
+				local mark = (cur and m.ref == cur.ref) and "* " or "  "
+				shown[#shown + 1] = mark .. m.ref
+			end
+		end
+		if #shown > 0 then
+			out[#out + 1] = "Available models:"
+			for _, line in ipairs(shown) do
+				out[#out + 1] = line
+			end
+		end
+		return table.concat(out, "\n")
+	end
+	local function build_picker_items(cur)
+		local list, can_use = sorted_models()
 		local items, sel = {}, 1
 		for i, m in ipairs(list) do
 			local parts = { m.name or m.id }
