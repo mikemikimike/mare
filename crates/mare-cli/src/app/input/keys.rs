@@ -121,7 +121,7 @@ impl App {
                 if self.modal.is_some() {
                     return false;
                 }
-                if self.completion.is_open() {
+                if self.completion.is_rendered_visible() {
                     if self.completion_matches_current_token() {
                         if let Some(c) = self.completion.popup.take() {
                             self.completion.invalidate();
@@ -138,6 +138,7 @@ impl App {
                         }
                     } else {
                         self.completion.invalidate();
+                        return true;
                     }
                 }
                 let act = self.ed().enter();
