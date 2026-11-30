@@ -8,12 +8,13 @@
 --- (`mare.keymap.context`).
 ---@alias mare.KeyContext "global"|"text"|"editor"|"editor.completion"|"editor.queue"|"editor.history"|"editor.selection"|"input"|"transcript"|"transcript.search"|"select"|"select.vim"|"select.search"|"confirm"|"help"|"info"|string
 --- Predicates the core evaluates (no Lua per key); "!x" negates, a list means all of them.
----@alias mare.KeyWhen "editor_empty"|"completion_open"|"paste_burst"|"working"|string
+---@alias mare.KeyWhen "editor_empty"|"completion_open"|"paste_burst"|"working"|"kitty_keyboard"|string
 ---@class mare.KeymapResolveOpts
 ---@field editor_empty? boolean
 ---@field working? boolean
 ---@field completion_open? boolean
 ---@field paste_burst? boolean
+---@field kitty_keyboard? boolean
 
 ---@class mare.KeymapResolveResult
 ---@field key string
@@ -31,6 +32,17 @@
 ---@field context mare.KeyContext
 ---@field desc string
 ---@field action string
+---@field when? mare.KeyWhen|mare.KeyWhen[]
+---@field layer? "default"|"plugin"|"user"|"project"
+---@field priority? number
+---@field owner? string
+
+---@class mare.KeymapReachableRow
+---@field context mare.KeyContext
+---@field key string
+---@field action string
+---@field declines boolean
+---@field desc? string
 ---@field when? mare.KeyWhen|mare.KeyWhen[]
 ---@field layer? "default"|"plugin"|"user"|"project"
 ---@field priority? number
@@ -95,6 +107,11 @@ function mare.keymap.list(opts) end
 ---@param context? mare.KeyContext
 ---@return string[]
 function mare.keymap.hint(action, context) end
+--- Every binding reachable in `context`'s lookup chain after predicate-mask coverage, declining
+--- actions and printable fallbacks are resolved by the core keymap.
+---@param context mare.KeyContext
+---@return mare.KeymapReachableRow[]
+function mare.keymap.reachable(context) end
 --- Registered core and Lua actions (`core = true` for core actions).
 ---@return {name: string, desc?: string, contexts?: string[], core: boolean, essential?: boolean, declines?: boolean}[]
 function mare.keymap.actions() end

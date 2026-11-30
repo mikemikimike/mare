@@ -747,6 +747,55 @@ pub(super) fn install(lua: &Lua, ui: &Table, shared: &Arc<UiShared>) -> mlua::Re
             Ok(keymap.hint(&action, &chain).into_iter().map(str::to_owned).collect::<Vec<_>>())
         })?,
     )?;
+    // Every reachable binding in a context's chain (or only that context's own layer): the same
+    // `Keymap::reachable_in_chain` coverage the TUI help uses, so Lua displays never re-implement
+    // predicate masks or predicate bits.
+    let s = sh!();
+    km_core.set(
+        "reachable",
+        lua.create_function(move |lua, context: String| {
+            let keymap = s.keymap.read().unwrap();
+            let chain = keymap.chain_for(&context).map_err(mlua::Error::runtime)?;
+            let rows = keymap.reachable_in_chain(&chain);
+            let out = lua.create_table_with_capacity(rows.len(), 0)?;
+            for (i, (ctx, key, entry)) in rows.into_iter().enumerate() {
+                let row = lua.create_table_with_capacity(0, 5)?;
+                row.raw_set("context", ctx)?;
+                row.raw_set("key", key)?;
+                row.raw_set("action", entry.action.as_str())?;
+                row.raw_set("declines", entry.declines)?;
+                row.raw_set("seq", entry.seq)?;
+                out.raw_set(i + 1, row)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    let s = sh!();
+    km_core.set(
+        "reachable_own",
+        lua.create_function(move |lua, context: String| {
+            let keymap = s.keymap.read().unwrap();
+            let rows = keymap.reachable_in_chain(&[context.as_str()]);
+            let out = lua.create_table_with_capacity(rows.len(), 0)?;
+            for (i, (ctx, key, entry)) in rows.into_iter().enumerate() {
+                let row = lua.create_table_with_capacity(0, 5)?;
+                row.raw_set("context", ctx)?;
+                row.raw_set("key", key)?;
+                row.raw_set("action", entry.action.as_str())?;
+                row.raw_set("declines", entry.declines)?;
+                row.raw_set("seq", entry.seq)?;
+                out.raw_set(i + 1, row)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    km_core.set(
+        "when_mask",
+        lua.create_function(
+            move |_, (all, none): (u8, u8)| Ok(mare_shared::bindings::When { all, none }.state_mask()),
+        )?,
+    )?;
+    km_core.set("all_states", lua.create_function(|_, ()| Ok(u32::MAX))?)?;
     // Shares `mare_shared::bindings::is_printable_key_name` with TUI dispatch.
     km_core.set(
         "is_printable",
@@ -802,6 +851,9 @@ pub(super) fn install(lua: &Lua, ui: &Table, shared: &Arc<UiShared>) -> mlua::Re
                 }
                 if o.get::<Option<bool>>("paste_burst")?.unwrap_or(false) {
                     bits |= mare_shared::bindings::PASTE_BURST;
+                }
+                if o.get::<Option<bool>>("kitty_keyboard")?.unwrap_or(false) {
+                    bits |= mare_shared::bindings::KITTY_KEYBOARD;
                 }
             }
             let km = s.keymap.read().unwrap();
