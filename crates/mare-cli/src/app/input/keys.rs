@@ -25,6 +25,7 @@ impl App {
                 if self.completion.is_open() {
                     self.completion.invalidate();
                 } else if self.working.is_none() && matches!(self.ed().raw_text().trim(), "!" | "!!") {
+                    self.bump_draft_generation();
                     self.ed().clear();
                 } else {
                     self.interrupt();
@@ -129,6 +130,9 @@ impl App {
                                 c.items.get(c.selected).is_some_and(|i| i.insert.starts_with('/') && i.auto_execute);
                             self.accept_completion(c);
                             if auto && self.ed().raw_text().split_whitespace().count() == 1 {
+                                if self.block_submit_while_pasting() {
+                                    return true;
+                                }
                                 let (text, elements) = self.ed().text_with_elements();
                                 self.ed().set_submitted_elements(elements);
                                 self.ed().clear();
@@ -140,6 +144,9 @@ impl App {
                         self.completion.invalidate();
                         return true;
                     }
+                }
+                if self.block_submit_while_pasting() {
+                    return true;
                 }
                 let act = self.ed().enter();
                 return self.apply_editor_action(act);
@@ -344,7 +351,7 @@ impl App {
 
     /// The reserved interrupt key acts on the topmost focus before any keymap lookup.
     fn handle_ctrl_c_at(&mut self, now: Instant) {
-        if let Some(modal) = self.modal.take() {
+        if let Some(modal) = self.take_modal() {
             self.disarm_quit();
             if matches!(self.pending_prefix, Some((_, KeyFocus::Select))) {
                 self.pending_prefix = None;
@@ -487,6 +494,7 @@ impl App {
                     if self.ui.queue_mode.load(std::sync::atomic::Ordering::Relaxed) == mare_tui::queue_keys::EDITING {
                         self.cancel_queue_mode(true);
                     }
+                    self.bump_draft_generation();
                     self.ed().recall(&text, true);
                 }
             }
@@ -495,12 +503,14 @@ impl App {
                     if self.ui.queue_mode.load(std::sync::atomic::Ordering::Relaxed) == mare_tui::queue_keys::EDITING {
                         self.cancel_queue_mode(true);
                     }
+                    self.bump_draft_generation();
                     self.ed().recall(&text, false);
                 }
                 HistNav::Draft(d) => {
                     if self.ui.queue_mode.load(std::sync::atomic::Ordering::Relaxed) == mare_tui::queue_keys::EDITING {
                         self.cancel_queue_mode(true);
                     }
+                    self.bump_draft_generation();
                     self.ed().set_text(&d);
                 }
                 HistNav::Stay => {}
