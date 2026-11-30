@@ -214,7 +214,8 @@ return function(D)
 	-- the model layer: what the catalogue says (reasoning, efforts, effort_map, verbosity), then
 	-- `mare.model{ params = }` (definitions, or plain values = that model's defaults)
 	local function model_rules(model)
-		local derived = { layer = "model", where = "model " .. tostring(model.ref), spec = 4, seq = 0, define = {} }
+		local derived =
+			{ derived = true, layer = "model", where = "model " .. tostring(model.ref), spec = 4, seq = 0, define = {} }
 		if not model.reasoning then
 			derived.remove = { "effort" }
 		else
@@ -306,6 +307,11 @@ return function(D)
 
 	local function merge_option(def, o, rule)
 		local cur = def.index[o.value]
+		-- Model-derived options cannot reopen a value a provider explicitly removed; later
+		-- user/project/agent/session/request rules can still add it back.
+		if rule.derived and def.gone[o.value] then
+			return
+		end
 		def.gone[o.value] = nil
 		if not cur then
 			cur = { value = o.value, wire = {} }
@@ -336,11 +342,12 @@ return function(D)
 				return
 			end
 			for _, v in ipairs(type(vals) == "table" and vals or { vals }) do
-				d.index[v] = nil
 				d.gone[v] = true
 				for i = #d.options, 1, -1 do
 					if d.options[i].value == v then
-						table.remove(d.options, i)
+						local removed = { value = v, wire = {} }
+						d.options[i] = removed
+						d.index[v] = removed
 					end
 				end
 			end
@@ -474,6 +481,14 @@ return function(D)
 				for i, o in ipairs(d.options) do
 					d.rank[o.value] = i
 				end
+				-- Retain removed slots only until the rank is recorded.
+				for i = #d.options, 1, -1 do
+					local value = d.options[i].value
+					if d.gone[value] then
+						d.index[value] = nil
+						table.remove(d.options, i)
+					end
+				end
 				if d.type == "bool" then
 					d.list = { true, false }
 				else
@@ -555,7 +570,7 @@ return function(D)
 		return r[v]
 	end
 
-	--- nearest offered option (higher on a tie; non-off effort requests never clamp to off/none);
+	--- nearest offered option (effort ties round up, other enum ties down; non-off effort requests never clamp to off/none);
 	--- an explicit alias (a model's effort_map) wins first, then an exact offered option.
 	--- For effort parameters, vendor words (`light`, `extra_high`, `none`) map to canonical ranks.
 	--- An option no layer defines ranks as the middle (`medium` / 4) so clamping always lands on an
@@ -579,7 +594,8 @@ return function(D)
 			if not (skip_off and is_off_effort(e)) then
 				local re = option_rank(d, e) or mid
 				local dist = math.abs(re - w)
-				if dist < bestd or (dist == bestd and re > bestr) then
+				local tie_better = d.id == "effort" and re > bestr or d.id ~= "effort" and re < bestr
+				if dist < bestd or (dist == bestd and tie_better) then
 					best, bestd, bestr = e, dist, re
 				end
 			end

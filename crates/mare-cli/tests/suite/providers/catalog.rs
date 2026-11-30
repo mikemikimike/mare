@@ -506,8 +506,13 @@ return {
             mare.fs.stat = spy.orig_stat
             mare.fs._fs_spy = nil
 
-            -- Seed model before request/prepare has static 1000000 (resolve does no blocking I/O).
-            local before_m = assert(LLM:resolve("deepseek/deepseek-flash"))
+            -- Inspect the nonblocking model list before request/prepare. Explicit resolution
+            -- hydrates pending catalogs, so it cannot be used to observe the cold seed.
+            local before_m
+            for _, m in ipairs(LLM:models()) do
+              if m.ref == "deepseek/deepseek-flash" then before_m = m end
+            end
+            assert(before_m)
             local seed_before = before_m.context_window
 
             -- Headless first request (no ui/ready!): prepare_request barrier awaits disk cache for
@@ -533,7 +538,7 @@ return {
             reload_reads.is_empty(),
             "full reload apply (llm + provider-* + statusline render) must not read auth.json or models-cache: {reload_reads:?}"
         );
-        assert_eq!(seed_before, 1_048_576, "resolve must not block on disk I/O");
+        assert_eq!(seed_before, 1_048_576, "model list must not block on disk catalog I/O");
         assert_eq!(
             seed_after_prepare, 42000,
             "headless request/prepare barrier must hydrate seed model's cached context_window"
@@ -3078,9 +3083,13 @@ async fn readiness_prepare_preserves_model_when_already_hydrated_and_replaces_wh
 
                 recv_or_timeout(write_entered_rx, "write_entered")
 
-                -- Capture static seed while refresh_models holds the per-provider lock (pending_catalog is still true).
-                local seed_m = assert(LLM:resolve("refprov/seed-p"))
-                assert(seed_m.context_window == 16000)
+                -- Inspect the cold seed without awaiting hydration while refresh_models holds the
+                -- catalog lock. Explicit resolve would wait for the write release we send below.
+                local seed_m
+                for _, m in ipairs(LLM:models()) do
+                  if m.ref == "refprov/seed-p" then seed_m = m end
+                end
+                assert(seed_m and seed_m.context_window == 16000)
 
                 local prep_done_tx, prep_done_rx = mare.task.channel()
                 local args2 = {{ model = seed_m }}
