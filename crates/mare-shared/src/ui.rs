@@ -115,6 +115,11 @@ pub enum Node {
         omitted: usize,
         child: Box<Self>,
     },
+    /// Fold multi-file diffs across a shared total diff-line budget while keeping headers/status lines visible.
+    DiffFold {
+        max: usize,
+        child: Box<Self>,
+    },
     /// A bordered panel: title embedded in the top border, footer (`3 of 42`) at
     /// the right of the bottom border; `border_style` is a named style (focus / search colors are
     /// chosen by the Lua component), the charset comes from the theme unless `border` is set.
@@ -171,9 +176,10 @@ impl Node {
             Self::PresentedMarkdown { text, blocks } => {
                 crate::markdown::has_images(text) || blocks.values().any(Self::contains_images)
             }
-            Self::Indent { child, .. } | Self::Clip { child, .. } | Self::Block { child, .. } => {
-                child.contains_images()
-            }
+            Self::Indent { child, .. }
+            | Self::Clip { child, .. }
+            | Self::DiffFold { child, .. }
+            | Self::Block { child, .. } => child.contains_images(),
             Self::Frames { frames, still, .. } => frames.iter().any(Self::contains_images) || still.contains_images(),
             Self::Split { left, right, .. } => left.contains_images() || right.contains_images(),
             _ => false,
@@ -196,7 +202,10 @@ impl Node {
             }
             Self::Lines(items) | Self::Row(items) => items.iter().any(Self::has_animation),
             Self::PresentedMarkdown { blocks, .. } => blocks.values().any(Self::has_animation),
-            Self::Indent { child, .. } | Self::Clip { child, .. } | Self::Block { child, .. } => child.has_animation(),
+            Self::Indent { child, .. }
+            | Self::Clip { child, .. }
+            | Self::DiffFold { child, .. }
+            | Self::Block { child, .. } => child.has_animation(),
             Self::Split { left, right, .. } => left.has_animation() || right.has_animation(),
             Self::Image { fallback, .. } => fallback.as_deref().is_some_and(Self::has_animation),
             _ => false,
@@ -640,6 +649,7 @@ pub enum Osc52Status {
 #[derive(Clone, Copy)]
 pub struct UiHooks {
     pub render: fn(&Node, usize, &Theme) -> Vec<Line>,
+    pub render_with_expand_key: fn(&Node, usize, &Theme, Option<&str>) -> Vec<Line>,
     pub normalize_key: fn(&str) -> String,
     /// OSC 52 through the TUI's single write exit; only writes while the TUI owns the terminal.
     pub osc52: fn(&str) -> Osc52Status,
@@ -698,8 +708,16 @@ impl UiShared {
     /// Render a node with the injected renderer (plain fallback without a TUI layer).
     pub fn render(&self, node: &Node, width: usize) -> Vec<Line> {
         let theme = self.theme.read().unwrap().clone();
+        let expand_key = {
+            let km = self.keymap.read().unwrap();
+            if km.is_unconfigured() {
+                Some("ctrl+o".to_string())
+            } else {
+                km.action_key_label("toggle-expand", "editor")
+            }
+        };
         match HOOKS.get() {
-            Some(h) => (h.render)(node, width, &theme),
+            Some(h) => (h.render_with_expand_key)(node, width, &theme, expand_key.as_deref()),
             None => vec![],
         }
     }

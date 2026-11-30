@@ -252,6 +252,11 @@ impl Keymap {
         self.contexts.get(name)
     }
 
+    /// True before any binding has been installed (e.g. hosts without `keymap-default`).
+    pub fn is_unconfigured(&self) -> bool {
+        self.generation == 0
+    }
+
     /// Check that `context` exists and can be bound in this wave.
     pub fn check_bindable(&self, context: &str) -> Result<(), String> {
         match self.contexts.get(context) {
@@ -686,6 +691,15 @@ impl Keymap {
             Reverse(*ra).cmp(&Reverse(*rb)).then(Reverse(*pa).cmp(&Reverse(*pb))).then(sa.cmp(sb)).then(ka.cmp(kb))
         });
         items.into_iter().map(|(k, _)| k).collect()
+    }
+
+    /// Primary key label for `action` resolved along `chain_for(context)` (including active subcontexts).
+    pub fn action_key_label(&self, action: &str, context: &str) -> Option<String> {
+        let base = self.chain_for(context).ok()?;
+        let active = self.active_subcontexts_for(context);
+        let mut chain: Vec<&str> = active.iter().map(String::as_str).collect();
+        chain.extend(base);
+        self.hint(action, &chain).first().map(|key| key_label(key))
     }
 
     /// Compute [`Self::hint`] for every reachable action along `chain` in a single pass.
@@ -1173,5 +1187,23 @@ mod tests {
             let actual = all.get(action).cloned().unwrap_or_default();
             assert_eq!(actual, expected, "mismatch for action `{action}`");
         }
+    }
+
+    #[test]
+    fn action_key_label_resolves_via_context_chain() {
+        let mut km = Keymap::new();
+        let entry = |rank, seq| Entry {
+            action: "toggle-expand".into(),
+            unbound: false,
+            when: When::default(),
+            declines: false,
+            rank,
+            priority: Priority::default(),
+            seq,
+        };
+        km.set("global", "ctrl+g".into(), vec![entry(1, 1)]);
+        assert_eq!(km.action_key_label("toggle-expand", "editor").as_deref(), Some("Ctrl+G"));
+        km.set("editor", "ctrl+x".into(), vec![entry(3, 2)]);
+        assert_eq!(km.action_key_label("toggle-expand", "editor").as_deref(), Some("Ctrl+X"));
     }
 }
