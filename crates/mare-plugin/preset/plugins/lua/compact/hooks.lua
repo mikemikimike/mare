@@ -130,7 +130,7 @@ local function make_prepare_request(ctx, cfg, S, metrics, run_compact)
 			if S.svc.usage and S.usage_version == S.version and S.usage_model == model.ref then
 				used = math.max(used, S.svc.usage:context_tokens() or 0)
 			end
-			if S.stalled and limit and used <= limit * 0.9 then
+			if (S.stalled or S.length_cap_key) and limit and used <= limit * 0.9 then
 				S.reset_compaction_guard()
 			end
 			if
@@ -178,10 +178,29 @@ local function make_prepare_request(ctx, cfg, S, metrics, run_compact)
 				if changed then
 					msgs = lib.replace_history(msgs, start, #history, after)
 				end
+				local res_kind = not called and type(res) == "table" and type(res.data) == "table" and res.data.kind
+					or nil
+				local keep_cap = S.prepared and S.prepared.keep_length_cap
+				if S.prepared then
+					S.prepared.keep_length_cap = nil
+				end
 				if called and type(res) == "table" and (res.status == "compacted" or res.status == "unchanged") then
-					S.fail_backoff, S.retry_at = nil, 0
+					S.fail_backoff, S.retry_at, S.length_cap_key = nil, 0, nil
 					S.last_compacted = metrics.estimate(ctx.agent:messages()) + S.prepared.overhead
+				elseif res_kind == "length" then
+					S.length_cap_key = S.prepared.length_cap_record
+					S.fail_backoff, S.retry_at = nil, 0
+					local msg = type(res) == "table" and res.message or "summary hit the token cap and is incomplete"
+					ctx.bus:emit("host/notice", {
+						level = "warning",
+						text = "Automatic compaction paused: " .. tostring(msg),
+					})
+				elseif res_kind == "length_suppressed" then
+					S.fail_backoff, S.retry_at = nil, 0
 				else
+					if not keep_cap then
+						S.length_cap_key = nil
+					end
 					S.fail_backoff =
 						math.min((S.fail_backoff or cfg.failure_backoff_ms / 2) * 2, cfg.failure_backoff_max_ms)
 					S.retry_at = mare.task.clock() + S.fail_backoff
@@ -216,6 +235,10 @@ function M.create(ctx, cfg, S, metrics, compact, run_compact)
 			S.reset_compaction_guard()
 			S.last_compacted = metrics.estimate(ctx.agent:messages()) + metrics.overhead()
 		end
+		local suppressed = S.prepared and S.prepared.length_suppressed or false
+		if S.prepared then
+			S.prepared.length_suppressed = nil
+		end
 		if not mare.ui.connected() then
 			return
 		end
@@ -228,7 +251,7 @@ function M.create(ctx, cfg, S, metrics, compact, run_compact)
 			local msg = require("mare_lib").error_message(ev.error) or tostring(ev.error)
 			if ev.changed then
 				ui.notify("Compaction incomplete: " .. msg, "warning")
-			else
+			elseif not suppressed then
 				ui.notify("Compaction failed: " .. msg, "error")
 			end
 			return
