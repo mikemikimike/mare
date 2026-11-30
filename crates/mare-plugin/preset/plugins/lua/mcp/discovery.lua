@@ -8,24 +8,43 @@ return function(D)
 	local resolve_tier = D.exposure.resolve_tier
 	local connect = D.connection.connect
 
+	local function server_has_tier(e, tier)
+		if resolve_tier(e.tier) == tier then
+			return true
+		end
+		for _, tool_tier in pairs(type(e.srv.tools) == "table" and e.srv.tools or {}) do
+			if resolve_tier(tool_tier) == tier then
+				return true
+			end
+		end
+		return false
+	end
+
 	local function has_tier(tier)
 		for _, e in pairs(servers) do
 			if not e.rejected and enabled(e) and e.tier ~= "hidden" then
-				if resolve_tier(e.tier) == tier then
+				if server_has_tier(e, tier) then
 					return true
-				end
-				for _, t in pairs(type(e.srv.tools) == "table" and e.srv.tools or {}) do
-					if resolve_tier(t) == tier then
-						return true
-					end
 				end
 			end
 		end
 		return false
 	end
 
+	local function deferred_sources()
+		local out = {}
+		for _, n in ipairs(order) do
+			local e = servers[n]
+			if e and not blocked(e) and server_has_tier(e, "deferred") then
+				out[#out + 1] = D.approvals.source_id(e)
+			end
+		end
+		return out
+	end
+
 	if has_tier("deferred") and require("mare_lib").callable(ctx.tools.register_search_source) then
 		ctx.tools:register_search_source({
+			sources = deferred_sources,
 			prepare = function()
 				-- Uncached deferred servers connect on the first search.
 				for _, n in ipairs(order) do

@@ -112,6 +112,7 @@ return {
 					terminate = "boolean",
 					search = "table",
 					sort_key = "string",
+					source = "string",
 					is_current = "fun(): boolean",
 					access = "fun(args: table, ctx?: table): table[]",
 				},
@@ -173,13 +174,15 @@ return {
 			definitions = {
 				doc = "Build wire-ready tool declaration tables for `model` (optionally filtered to `names`). "
 					.. "Pass `{ include_deferred_candidates = true }` in `opts` only from request-build pipelines "
-					.. "that run hooks/constraints and immediately finalize via `bind_declarations`.",
+					.. "that run hooks/constraints and immediately finalize via `bind_declarations`. "
+					.. "Pass `explicit_declarations` when filtering against a synthesized child tool ceiling.",
 				poisoned = "allow",
 				lua_unchecked = true,
 				params = object({
 					names = { type = "array", items = string },
 					step_id = string,
 					include_deferred_candidates = boolean,
+					explicit_declarations = { type = "array", items = string },
 				}),
 				lua = { model = "mare.Model?" },
 				order = { "model", "names", "..." },
@@ -401,8 +404,17 @@ return {
 				registration = true,
 				lua_unchecked = true,
 				params = object({}),
-				lua = { definition = "{prepare: async fun()}" },
+				lua = { definition = "{prepare: async fun(), sources?: string[]|fun(): string[]}" },
 				order = { "definition" },
+			},
+			discovery_sources = {
+				doc = "Discovery source identities advertised by registered lazy search sources.",
+				optional = true,
+				poisoned = "allow",
+				lua_unchecked = true,
+				params = object({}),
+				order = {},
+				result = { type = "array", items = string },
 			},
 			output_channel = {
 				doc = "Open an optional streaming output channel owned by the tools service, or `nil, err`.",

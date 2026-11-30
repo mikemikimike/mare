@@ -307,6 +307,7 @@ return function(D)
 			parameters = t.inputSchema,
 			external_schema = true,
 			unconfined = true,
+			source = D.approvals and D.approvals.source_id and D.approvals.source_id(e) or nil,
 			exposure = exposure,
 			sort_key = e.name .. "\0" .. tostring(t.name) .. "\0" .. tname,
 			search = { aliases = { t.name }, text = e.name .. " " .. (e.srv.description or "") },
@@ -760,6 +761,7 @@ return function(D)
 
 	return {
 		connect = connect,
+		spec_of = spec_of,
 		client_of = client_of,
 		register = register,
 		unregister = unregister,

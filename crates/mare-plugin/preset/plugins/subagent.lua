@@ -473,6 +473,7 @@ return {
 			local resolved = lib.copy_deep(opts)
 			resolved.type = nil
 			resolved.fork = nil
+			resolved.tool_explicit_declarations = nil
 			for _, key in ipairs({ "system", "model", "effort" }) do
 				if resolved[key] == nil then
 					resolved[key] = def[key]
@@ -490,11 +491,12 @@ return {
 				resolved.config.plugins.permissions.preset = "read-only"
 			end
 			local wanted, parent_names = resolved.tools, tool_context and tool_context.declared_tools
+			local parent_model = (tool_context and tool_context.model) or (svc.llm and svc.llm:current()) or nil
 			if parent_names == nil then
 				if not svc.llm then
 					lib.fail("unavailable", "llm service is required to resolve the parent tool ceiling")
 				end
-				local model = svc.llm:current()
+				local model = parent_model or svc.llm:current()
 				local request = svc.llm:constrain_request({
 					model = model,
 					tools = ctx.tools:definitions(model),
@@ -534,22 +536,125 @@ return {
 			if cli_reason then
 				lib.fail(cli_error and "invalid_arguments" or "subagent.unknown_type", cli_reason)
 			end
-			local denied, allow = {}, mare.json.array()
+			local denied, denied_list, allow = {}, mare.json.array(), mare.json.array()
+			local cli_tools = type(mare.config.tools_enabled) == "table" and mare.config.tools_enabled or nil
 			for _, name in ipairs(def.disallowed_tools or {}) do
-				denied[name] = true
+				if not denied[name] then
+					denied[name] = true
+					denied_list[#denied_list + 1] = name
+				end
+			end
+			for _, name in ipairs((parent_type and parent_type.disallowed_tools) or {}) do
+				if not denied[name] then
+					denied[name] = true
+					denied_list[#denied_list + 1] = name
+				end
 			end
 			for _, name in ipairs(parent_names) do
 				if
 					not denied[name]
 					and (not parent_type or parent_type.tools == nil or table.find(parent_type.tools, name))
-					and (not parent_type or not table.find(parent_type.disallowed_tools or {}, name))
 					and (def.tools == nil or table.find(def.tools, name))
 					and (wanted == nil or table.find(wanted, name))
+					and (cli_tools == nil or table.find(cli_tools, name))
 				then
 					allow[#allow + 1] = name
 				end
 			end
+			local allow_set = {}
+			for _, name in ipairs(allow) do
+				allow_set[name] = true
+			end
+			local candidates = wanted or def.tools or (parent_type and parent_type.tools) or cli_tools
+			local parent_is_native = parent_model ~= nil and parent_model.tool_update == "addition_only"
+			local needs_call_proxy = false
+			-- `tool_search` can discover cold MCP names that are not in the registry yet. An
+			-- explicit child allowlist may grant those exact names, but it must not turn the
+			-- source scope into permission for every tool from that source.
+			if table.find(allow, "tool_search") and ctx.tools.discovery_sources then
+				local sources = ctx.tools:discovery_sources()
+				if type(sources) == "table" and #sources > 0 then
+					resolved.tool_discovery_sources = sources
+					if candidates then
+						local discovery_names = mare.json.array()
+						local discovery_seen = {}
+						for _, name in ipairs(candidates) do
+							local registered = type(name) == "string" and ctx.tools:get(name) or nil
+							if
+								type(name) == "string"
+								and name:match("^mcp__")
+								and not discovery_seen[name]
+								and not denied[name]
+								and not ctx.tools:is_disabled(name)
+								and (wanted == nil or table.find(wanted, name))
+								and (cli_tools == nil or table.find(cli_tools, name))
+								and (def.tools == nil or table.find(def.tools, name))
+								and (not parent_type or parent_type.tools == nil or table.find(parent_type.tools, name))
+								and (not registered or (registered.exposure == "deferred" and allow_set[name] == true))
+							then
+								discovery_seen[name] = true
+								discovery_names[#discovery_names + 1] = name
+								if not registered then
+									needs_call_proxy = true
+									if not allow_set[name] then
+										allow[#allow + 1] = name
+										allow_set[name] = true
+									end
+								end
+							end
+						end
+						resolved.tool_discovery_names = discovery_names
+					else
+						-- Default source-scoped discovery (such as `general` without an explicit whitelist)
+						-- also needs the proxy adapter when a native parent delegates to a non-native child.
+						needs_call_proxy = true
+					end
+					for _, td in ipairs(ctx.tools:list()) do
+						local td_name = td.name
+						if
+							td.exposure == "deferred"
+							and type(td_name) == "string"
+							and not allow_set[td_name]
+							and not denied[td_name]
+						then
+							denied[td_name] = true
+							denied_list[#denied_list + 1] = td_name
+						end
+					end
+				end
+			end
+			-- `call_tool` is only the non-native child's invocation adapter (`call_tool.enabled(model)`
+			-- suppresses it on native child requests). A native parent cannot see `call_tool` in its
+			-- own declarations, so grant the adapter separately when discovery authority requires it.
+			local tool_allowed = mare.subagent and mare.subagent.tool_allowed
+			if
+				parent_is_native
+				and needs_call_proxy
+				and not denied.call_tool
+				and not ctx.tools:is_disabled("call_tool")
+				and (cli_tools == nil or table.find(cli_tools, "call_tool"))
+				and (not tool_allowed or tool_allowed("call_tool"))
+				and ctx.tools:get("call_tool") ~= nil
+				and not allow_set.call_tool
+			then
+				allow[#allow + 1] = "call_tool"
+				allow_set.call_tool = true
+			end
+			local has_explicit_selection = candidates ~= nil
+			local explicit_declarations = mare.json.array()
+			if has_explicit_selection then
+				for _, name in ipairs(allow) do
+					local td = ctx.tools:get(name)
+					if td and td.exposure == "deferred" then
+						explicit_declarations[#explicit_declarations + 1] = name
+					end
+				end
+			end
 			resolved.tools = allow
+			resolved.tool_explicit_declarations = explicit_declarations
+			if #denied_list > 0 then
+				resolved.tool_ceiling_denied = denied_list
+			end
 			local snap, session, parent
 			local execution = mare.exec and mare.exec.current and mare.exec.current() or nil
 			local in_tool = execution ~= nil
