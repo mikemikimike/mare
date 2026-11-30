@@ -223,33 +223,93 @@ return {
 			return project_turns(mare.snapshot.turns() or {})
 		end
 
+		--- what a turn's last write left behind, when that content can still be produced: its
+		--- backup, or the file itself when it still has that exact content
+		local function after_content(f)
+			if f.after == nil then
+				return nil
+			end
+			local body = mare.snapshot.content(f.after)
+			if body ~= nil then
+				return body
+			end
+			local now = mare.fs.read(f.path)
+			if now ~= nil and mare.crypto.sha256(now) == f.after then
+				return now
+			end
+			return nil
+		end
+
 		--- diffs() -> turns() with each file's own change in that turn (oldest first): `old` = its
-		--- backup at the turn's start, `new` = its backup at the next turn that touched it, else the
-		--- file now; `adds` / `dels` counted; nothing loaded for `missing` files
+		--- backup at the turn's start, `new` = what that turn's last write left behind (its
+		--- recorded result); `adds` / `dels` counted; nothing loaded for `missing` files, and an
+		--- `unavailable` result (its backup was trimmed) is marked rather than substituted
 		function changes.diffs(_, _)
 			local list = changes.turns(changes, ctx)
 			for i, t in ipairs(list) do
 				for _, f in ipairs(t.files) do
 					if not f.missing then
-						f.old = f.before and mare.snapshot.content(f.before) or ""
-						local nxt
-						for j = i + 1, #list do
-							for _, g in ipairs(list[j].files) do
-								if g.path == f.path then
-									nxt = g
-									break
+						-- the turn's own baseline must still be readable; a trimmed backup is
+						-- reported, never shown as an empty file (a whole-file addition)
+						if type(f.before) == "string" then
+							local before = mare.snapshot.content(f.before)
+							if before == nil then
+								f.unavailable = true
+							else
+								f.old = before
+							end
+						else
+							f.old = ""
+						end
+						if not f.unavailable then
+							-- what this turn's writes left behind: a subagent writes under the
+							-- turn that started it even after a later turn touched the file, so
+							-- the next turn's baseline is not necessarily this turn's result
+							if f.deleted then
+								f.new = ""
+							elseif f.after ~= nil then
+								local own = after_content(f)
+								if own == nil then
+									-- recorded but trimmed or unreadable: say so instead of
+									-- showing another turn's content
+									f.unavailable = true
+								else
+									f.new = own
+								end
+							else
+								-- no completed write was recorded: the next turn's baseline,
+								-- else the file as it is now
+								local nxt
+								for j = i + 1, #list do
+									for _, g in ipairs(list[j].files) do
+										if g.path == f.path then
+											nxt = g
+											break
+										end
+									end
+									if nxt then
+										break
+									end
+								end
+								if nxt then
+									if type(nxt.before) == "string" then
+										local before = mare.snapshot.content(nxt.before)
+										if before == nil then
+											f.unavailable = true
+										else
+											f.new = before
+										end
+									else
+										f.new = ""
+									end
+								else
+									f.new = mare.fs.read(f.path) or ""
 								end
 							end
-							if nxt then
-								break
-							end
 						end
-						if nxt then
-							f.new = nxt.before and mare.snapshot.content(nxt.before) or ""
-						else
-							f.new = mare.fs.read(f.path) or ""
+						if not f.unavailable then
+							f.adds, f.dels = mare.text.diff_stats(f.old, f.new)
 						end
-						f.adds, f.dels = mare.text.diff_stats(f.old, f.new)
 					end
 				end
 			end
@@ -277,6 +337,7 @@ return {
 				conflicts = r.conflicts,
 				missing = r.missing,
 				refused = r.refused,
+				interleaved = r.interleaved,
 				failed = r.failed,
 			})
 			return r
@@ -294,6 +355,12 @@ return {
 				return ui.Lines({
 					head,
 					ui.Line({ ui.Span("  (no backup: too large, a link, or trimmed)"):hl("MareDim") }),
+				})
+			end
+			if f.unavailable then
+				return ui.Lines({
+					head,
+					ui.Line({ ui.Span("  (result unavailable: its backup was trimmed)"):hl("MareDim") }),
 				})
 			end
 			return ui.Lines({ head, ui.Diff({ old = f.old or "", new = f.new or "", path = rel(f.path) }), ui.Line({}) })
@@ -332,6 +399,12 @@ return {
 			if #(r.refused or {}) > 0 then
 				parts[#parts + 1] = ("%d refused (now a link): %s"):format(#r.refused, table.concat(r.refused, ", "))
 			end
+			if #(r.interleaved or {}) > 0 then
+				parts[#parts + 1] = ("%d changed by another turn in between (not restored): %s"):format(
+					#r.interleaved,
+					table.concat(r.interleaved, ", ")
+				)
+			end
 			if #(r.failed or {}) > 0 then
 				local f = {}
 				for _, x in ipairs(r.failed) do
@@ -339,7 +412,7 @@ return {
 				end
 				parts[#parts + 1] = "failed: " .. table.concat(f, ", ")
 			end
-			local bad = #(r.missing or {}) + #(r.refused or {}) + #(r.failed or {}) > 0
+			local bad = #(r.missing or {}) + #(r.refused or {}) + #(r.interleaved or {}) + #(r.failed or {}) > 0
 			ui.notify(table.concat(parts, "; "), bad and "warning" or "info")
 		end
 
