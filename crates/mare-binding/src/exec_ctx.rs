@@ -550,10 +550,66 @@ return function(ctx, f, ...)
 end
 "#;
 
+fn safe_meta_field(ctx: &Table, key: &str) -> String {
+    ctx.get::<Option<String>>(key)
+        .ok()
+        .flatten()
+        .filter(|s| mare_shared::diagnostics::is_safe_metadata_id(s))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+struct ExecMeta {
+    tool: String,
+    tool_call_id: String,
+    session_id: String,
+    session_epoch: String,
+    execution_id: String,
+}
+
+impl ExecMeta {
+    fn from_table(ctx: &Table) -> Self {
+        let session_epoch = safe_meta_field(ctx, "session_epoch");
+        let session_epoch =
+            if session_epoch == "-" { safe_meta_field(ctx, "session_generation") } else { session_epoch };
+        Self {
+            tool: safe_meta_field(ctx, "tool"),
+            tool_call_id: safe_meta_field(ctx, "tool_call_id"),
+            session_id: safe_meta_field(ctx, "session_id"),
+            session_epoch,
+            execution_id: safe_meta_field(ctx, "execution_id"),
+        }
+    }
+}
+
+fn safe_exec_error_code(code: Option<&str>) -> std::borrow::Cow<'_, str> {
+    let Some(raw) = code else {
+        return std::borrow::Cow::Borrowed("-");
+    };
+    let normalized = crate::ossandbox::normalize_diagnostic_error_code(raw);
+    let candidate = normalized.as_deref().unwrap_or(raw);
+    if candidate.len() <= 128 && mare_shared::lua_error::is_valid_error_code(candidate) {
+        match normalized {
+            Some(owned) => std::borrow::Cow::Owned(owned),
+            None => std::borrow::Cow::Borrowed(raw),
+        }
+    } else {
+        std::borrow::Cow::Borrowed("-")
+    }
+}
+
+fn safe_exec_outcome(outcome: Option<&str>) -> &str {
+    match outcome {
+        Some("ok" | "error" | "refused" | "cancelled" | "timeout") => outcome.unwrap(),
+        _ => "error",
+    }
+}
+
 pub fn install(lua: &Lua, mare: &Table) -> mlua::Result<()> {
     exec_ctx::install_enforcer(lua, std::rc::Rc::new(BindingEnforcer));
     let t = lua.create_table()?;
     let run = lua.create_async_function(|lua, (ctx, f, args): (Table, mlua::Function, mlua::MultiValue)| {
+        let meta = ExecMeta::from_table(&ctx);
+        let started = std::time::Instant::now();
         // Nested runs narrow the outer policy, and all runs honor the session barrier.
         let unpoisoned = crate::exec_gate::check_unpoisoned(&lua);
         let ctx = match exec_ctx::current(&lua) {
@@ -561,24 +617,152 @@ pub fn install(lua: &Lua, mare: &Table) -> mlua::Result<()> {
             None => admit(&lua, &ctx).and_then(|()| freeze(&lua, ctx)),
         };
         async move {
-            unpoisoned?;
-            let ctx = ctx?;
+            if let Err(err) = unpoisoned {
+                tracing::debug!(
+                    target: "mare::exec",
+                    phase = "finish",
+                    tool = %meta.tool,
+                    tool_call_id = %meta.tool_call_id,
+                    session_id = %meta.session_id,
+                    session_epoch = %meta.session_epoch,
+                    execution_id = %meta.execution_id,
+                    outcome = "refused",
+                    error_code = "session_poisoned",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "exec context rejected"
+                );
+                return Err(err);
+            }
+            let ctx = match ctx {
+                Ok(c) => c,
+                Err(err) => {
+                    let code = mare_shared::lua_error::recall_error_code(&lua, &err);
+                    tracing::debug!(
+                        target: "mare::exec",
+                        phase = "finish",
+                        tool = %meta.tool,
+                        tool_call_id = %meta.tool_call_id,
+                        session_id = %meta.session_id,
+                        session_epoch = %meta.session_epoch,
+                        execution_id = %meta.execution_id,
+                        outcome = "refused",
+                        error_code = code.as_deref().unwrap_or("exec_admit_failed"),
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "exec context admission failed"
+                    );
+                    return Err(err);
+                }
+            };
+            tracing::debug!(
+                target: "mare::exec",
+                phase = "start",
+                tool = %meta.tool,
+                tool_call_id = %meta.tool_call_id,
+                session_id = %meta.session_id,
+                session_epoch = %meta.session_epoch,
+                execution_id = %meta.execution_id,
+                "exec context started"
+            );
             match exec_ctx::scoped_call(&lua, Some(ctx), f, args)?.await {
                 Ok(mut values) => {
+                    tracing::debug!(
+                        target: "mare::exec",
+                        phase = "finish",
+                        tool = %meta.tool,
+                        tool_call_id = %meta.tool_call_id,
+                        session_id = %meta.session_id,
+                        session_epoch = %meta.session_epoch,
+                        execution_id = %meta.execution_id,
+                        outcome = "ok",
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "exec context finished"
+                    );
                     values.push_front(mlua::Value::Boolean(true));
                     Ok(values)
                 }
                 Err(error) => match mare_shared::lua_error::recall_mlua_error(&lua, &error) {
                     Some(value) => {
+                        let code = mare_shared::lua_error::recall_table_error_code(&value);
+                        tracing::debug!(
+                            target: "mare::exec",
+                            phase = "finish",
+                            tool = %meta.tool,
+                            tool_call_id = %meta.tool_call_id,
+                            session_id = %meta.session_id,
+                            session_epoch = %meta.session_epoch,
+                            execution_id = %meta.execution_id,
+                            outcome = "error",
+                            error_code = code.as_deref().unwrap_or("tool_error"),
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            "exec context failed"
+                        );
                         Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(false), mlua::Value::Table(value)]))
                     }
-                    None => Err(error),
+                    None => {
+                        let code = mare_shared::lua_error::recall_error_code(&lua, &error);
+                        tracing::debug!(
+                            target: "mare::exec",
+                            phase = "finish",
+                            tool = %meta.tool,
+                            tool_call_id = %meta.tool_call_id,
+                            session_id = %meta.session_id,
+                            session_epoch = %meta.session_epoch,
+                            execution_id = %meta.execution_id,
+                            outcome = "error",
+                            error_code = code.as_deref().unwrap_or("exec_error"),
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            "exec context failed"
+                        );
+                        Err(error)
+                    }
                 },
             }
         }
     })?;
     // A mare.Error the function raised reaches the caller as that value.
     t.set("run", lua.load(RUN).set_name("=mare.exec.run").call::<mlua::Function>(run)?)?;
+    t.set(
+        "record",
+        lua.create_function(|_, info: Table| {
+            if !tracing::enabled!(target: "mare::exec", tracing::Level::DEBUG) {
+                return Ok(());
+            }
+            let meta = ExecMeta::from_table(&info);
+            let phase = info.get::<Option<String>>("phase").ok().flatten();
+            if phase.as_deref() == Some("start") {
+                tracing::debug!(
+                    target: "mare::exec",
+                    phase = "start",
+                    tool = %meta.tool,
+                    tool_call_id = %meta.tool_call_id,
+                    session_id = %meta.session_id,
+                    session_epoch = %meta.session_epoch,
+                    execution_id = %meta.execution_id,
+                    "tool execution started"
+                );
+            } else {
+                let outcome = info.get::<Option<String>>("outcome").ok().flatten();
+                let outcome = safe_exec_outcome(outcome.as_deref());
+                let raw_code = info.get::<Option<String>>("error_code").ok().flatten();
+                let error_code = safe_exec_error_code(raw_code.as_deref());
+                let duration_ms = info.get::<Option<u64>>("duration_ms").ok().flatten().unwrap_or(0);
+                tracing::debug!(
+                    target: "mare::exec",
+                    phase = "finish",
+                    tool = %meta.tool,
+                    tool_call_id = %meta.tool_call_id,
+                    session_id = %meta.session_id,
+                    session_epoch = %meta.session_epoch,
+                    execution_id = %meta.execution_id,
+                    outcome = %outcome,
+                    error_code = %error_code,
+                    duration_ms = duration_ms,
+                    "tool execution finished"
+                );
+            }
+            Ok(())
+        })?,
+    )?;
     t.set("current", lua.create_function(|lua, ()| public_current(lua))?)?;
     // mare.shared(name): one table per name for the life of the VM, the same for every plugin
     // and across plugin reloads and provider replacement (state a contract's providers share,

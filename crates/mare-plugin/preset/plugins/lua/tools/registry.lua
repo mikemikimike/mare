@@ -802,6 +802,10 @@ return function(D)
 		return { result_pipeline = 1 }
 	end
 
+	function tools.result_codes(_, _)
+		return require("tools.result_codes").table()
+	end
+
 	return {
 		tools = tools,
 		registry = registry,
