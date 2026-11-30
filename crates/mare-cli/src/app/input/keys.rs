@@ -3,6 +3,10 @@
 use super::prompt_history::HistNav;
 use crate::app::*;
 
+pub(in crate::app) fn altgr_char(key: &KeyEvent) -> Option<char> {
+    if key.modifiers.contains(Modifiers::CONTROL | Modifiers::ALT) { mare_tui::keys::printable_char(key) } else { None }
+}
+
 impl App {
     /// Whether the first active binding of a key is the requested core action.
     pub(super) fn key_selects_action(&self, chain: &[&str], key: &str, action: &str) -> bool {
@@ -273,7 +277,7 @@ impl App {
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent, at: Instant) {
-        if key.kind == KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release || matches!(key.code, KeyCode::Modifier(_)) {
             return;
         }
         if mare_tui::keys::is_ctrl_c(&key) {
@@ -286,16 +290,32 @@ impl App {
         // keys, Esc included; the overlay stays open underneath
         if self.transcript.is_open() {
             match self.modal {
-                Some(_) => self.handle_modal_key_at(key, at),
+                Some(_) => {
+                    let _ = self.handle_modal_key_at(key, at);
+                }
                 None => self.handle_transcript_key(key),
             }
             return;
         }
-        if self.handle_paste_burst_key(key, at) {
+        let is_altgr = altgr_char(&key).is_some();
+        let editor_altgr = self.modal.is_none() && is_altgr;
+        let modal_altgr = self.modal.is_some() && is_altgr;
+        if !editor_altgr && !modal_altgr && self.handle_paste_burst_key(key, at) {
             return;
         }
         if self.modal.is_some() {
-            self.handle_modal_key_at(key, at);
+            if modal_altgr {
+                // Match modal shortcuts before treating a Windows AltGr character as paste text.
+                // If the modal falls back to text, restore the prior burst and classify it then.
+                self.paste_guard.clear();
+                let saved_burst = std::mem::take(&mut self.burst);
+                if !self.handle_modal_key_at(key, at) {
+                    self.burst = saved_burst;
+                    self.handle_paste_burst_key(key, at);
+                }
+            } else {
+                self.handle_modal_key_at(key, at);
+            }
             return;
         }
         let ks = key_to_string(&key);
@@ -310,6 +330,12 @@ impl App {
                 return;
             }
         }
+        // Treat a modified key as a shortcut while resolving bindings; restore the
+        // prior burst only if the key actually falls back to text.
+        let saved_burst = editor_altgr.then(|| {
+            self.paste_guard.clear();
+            std::mem::take(&mut self.burst)
+        });
         let chain = self.current_editor_chain();
         let chain_refs: Vec<&str> = chain.iter().map(String::as_str).collect();
         // which-key (Yazi): after a prefix of multi-key bindings (`ctrl+x` of `ctrl+x g`), the next
@@ -327,14 +353,16 @@ impl App {
             _ => (&chain_refs[..], false),
         };
         let prev_rev = self.ed().text_revision();
-        let printable =
-            mare_tui::keys::printable_char(&key).is_some() || mare_shared::bindings::is_printable_key_name(&ks);
+        let altgr = altgr_char(&key);
+        let printable = altgr.is_some()
+            || mare_tui::keys::printable_char(&key).is_some()
+            || mare_shared::bindings::is_printable_key_name(&ks);
         let mut handled_in_editor = false;
         if self.dispatch_editor_bindings_stops(before_global, &ks) {
             handled_in_editor = true;
-        } else if printable && self.keymap.should_swallow_printable(before_global) {
+        } else if altgr.is_none() && printable && self.keymap.should_swallow_printable(before_global) {
             handled_in_editor = true;
-        } else if self.handle_editor_key(key) {
+        } else if altgr.is_none() && self.handle_editor_key(key) {
             handled_in_editor = true;
         }
         let is_enter = ks == "enter" || ks.ends_with("+enter");
@@ -344,8 +372,18 @@ impl App {
         if handled_in_editor {
             return;
         }
-        if has_global && !mare_shared::bindings::is_printable_key_name(&ks) {
-            self.run_bindings(&["global"], &ks, false);
+        if has_global
+            && (altgr.is_some() || !mare_shared::bindings::is_printable_key_name(&ks))
+            && self.dispatch_bindings_stops(&["global"], &ks, false)
+        {
+            return;
+        }
+        if let Some(burst) = saved_burst
+            && !self.keymap.should_swallow_printable(before_global)
+        {
+            self.burst = burst;
+            self.handle_paste_burst_key(key, at);
+            self.handle_editor_key(key);
         }
     }
 
@@ -421,7 +459,7 @@ impl App {
     /// newline, not a submit; the Enter Windows Terminal sends right after
     /// a bracketed paste is dropped. Timed by arrival timestamp (`now`), not processing time.
     fn handle_paste_burst_key(&mut self, key: KeyEvent, now: Instant) -> bool {
-        let plain = !key.modifiers.intersects(Modifiers::CONTROL | Modifiers::ALT);
+        let printable = mare_tui::keys::printable_char(&key).is_some();
         let is_approval = self.is_approval_modal();
         match key.code {
             KeyCode::Enter if key.modifiers.is_empty() => {
@@ -438,7 +476,7 @@ impl App {
                     return true;
                 }
             }
-            KeyCode::Char(_) if plain => {
+            KeyCode::Char(_) if printable => {
                 self.burst.on_char(now);
                 self.paste_guard.clear();
                 if self.burst_enabled && is_approval && self.burst.in_burst_sequence(now) {
