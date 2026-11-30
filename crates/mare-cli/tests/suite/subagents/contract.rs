@@ -54,6 +54,288 @@ async fn subagent_type_registry_has_one_owned_and_isolated_view() {
 }
 
 #[tokio::test]
+async fn repro_236_explicitly_allowed_deferred_tool_runs_eager_without_tool_search() {
+    local(async {
+        let env = TestEnv::new().await;
+        let plugins_dir = env.config_dir().join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        let req_capture = env.home.path().join("deferred-tool-req.json");
+        std::fs::write(
+            plugins_dir.join("native-tu-provider.lua"),
+            format!(
+                r#"return {{
+  name = "native-tu-provider",
+  inject = {{ "llm", "tools" }},
+  apply = function(ctx)
+    local calls = 0
+    ctx.llm:register_provider({{
+      provider = "nat",
+      no_key = true,
+      models = {{
+        {{ model_id = "tu", name = "TU", reasoning = false, tool_update = "addition_only", context_window = 128000, max_output = 4096 }},
+        {{ model_id = "plain", name = "Plain", reasoning = false, context_window = 128000, max_output = 4096 }},
+      }},
+      stream = function(req)
+        calls = calls + 1
+        local converted = require("provider-anthropic.wire").convert_tools(req.tools or {{}})
+        local ping
+        for _, tool in ipairs(converted) do
+          if tool.name == "mcp__srv__ping" then ping = tool end
+        end
+        local has_result = false
+        for _, message in ipairs(req.messages or {{}}) do
+          if message.role == "tool_result" then has_result = true end
+        end
+        if not has_result or req.model.id == "plain" then
+          mare.fs.write({:?}, mare.json.encode({{ raw = req.tools or {{}}, converted = converted }}))
+        end
+        if calls == 1 and ping and ping.defer_loading ~= true then
+          return {{
+            role = "assistant",
+            stop_reason = "tool_use",
+            content = {{{{ type = "tool_call", id = "ping-1", name = "mcp__srv__ping", arguments = {{}} }}}},
+          }}
+        end
+        return {{ role = "assistant", stop_reason = "stop", content = {{{{ type = "text", text = "done" }}}} }}
+      end,
+    }})
+    ctx.tools:register("mcp__srv__ping", {{
+      description = "deferred MCP ping tool",
+      exposure = "deferred",
+      side_effect = "read",
+      parameters = {{ type = "object", properties = {{}}, additionalProperties = false }},
+      execute = function() return {{ content = "mcp__srv__ping executed" }} end,
+    }})
+  end,
+}}"#,
+                req_capture.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let mut b = env.host().builtins(&["subagent", "provider-anthropic"]).no_session();
+        b.opts.config = json!({ "model": "nat/tu" });
+        b.opts.project_trusted = true;
+        b.opts.load_init = true;
+        b.opts.no_user_plugins = false;
+        let h = b.build().await;
+        expose(&h);
+
+        let child_json: String = eval(
+            &h,
+            r#"
+            assert(C.cordis:get("llm"):set_model("nat/tu"))
+            local subagent = C.cordis:get("subagent")
+            local run = subagent:start({
+              prompt = "call the explicitly allowed ping tool",
+              model = "nat/tu",
+              tools = { "mcp__srv__ping" },
+            })
+            local done = subagent:wait(run.subagent_id, { timeout_ms = 15000 })
+            assert(done and done.status == "completed", mare.json.encode(done))
+            return mare.json.encode(done)
+            "#,
+        )
+        .await;
+        let child: Value = serde_json::from_str(&child_json).unwrap();
+        let tool_result = child["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|message| message["role"] == "tool_result" && message["content"].to_string().contains("mcp__srv__ping executed"));
+        assert!(tool_result.is_some(), "the explicitly allowed deferred tool must actually run: {child}");
+
+        let captured: Value = serde_json::from_str(&std::fs::read_to_string(&req_capture).unwrap()).unwrap();
+        let tools = captured["converted"].as_array().unwrap_or_else(|| panic!("{captured}"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "tool_search"), "fixture must omit tool_search: {captured}");
+        let ping = tools
+            .iter()
+            .find(|tool| tool["name"] == "mcp__srv__ping")
+            .unwrap_or_else(|| panic!("expected ping tool in child request: {captured}"));
+        assert_ne!(
+            ping.get("defer_loading").and_then(Value::as_bool),
+            Some(true),
+            "an explicitly allowed deferred tool without a loader must be eager: {captured}"
+        );
+
+        let loader_json: String = eval(
+            &h,
+            r#"
+            local subagent = C.cordis:get("subagent")
+            local run = subagent:start({
+              prompt = "keep the deferred declaration when tool_search is allowed",
+              model = "nat/tu",
+              tools = { "tool_search", "mcp__srv__ping" },
+            })
+            local done = subagent:wait(run.subagent_id, { timeout_ms = 15000 })
+            assert(done and done.status == "completed", mare.json.encode(done))
+            return done.status
+            "#,
+        )
+        .await;
+        assert_eq!(loader_json, "completed");
+        let captured_with_loader: Value = serde_json::from_str(&std::fs::read_to_string(&req_capture).unwrap()).unwrap();
+        let tools_with_loader = captured_with_loader["converted"].as_array().unwrap_or_else(|| panic!("{captured_with_loader}"));
+        assert!(tools_with_loader.iter().any(|tool| tool["name"] == "tool_search"), "expected tool_search: {captured_with_loader}");
+        let ping_with_loader = tools_with_loader
+            .iter()
+            .find(|tool| tool["name"] == "mcp__srv__ping")
+            .unwrap_or_else(|| panic!("expected ping tool with loader: {captured_with_loader}"));
+        assert_eq!(
+            ping_with_loader.get("defer_loading").and_then(Value::as_bool),
+            Some(true),
+            "the tool should remain deferred when its loader is available: {captured_with_loader}"
+        );
+        // Verify non-native, post-hook constraint, and implicit-allowlist cases on `tools:definitions` + `tools:bind_declarations`:
+        // 1. Non-native model with `tools_enabled = { "tool_search", "mcp__srv__ping" }` (no `call_tool`):
+        //    `tool_search` alone cannot execute deferred tools on a non-native model, so the explicitly allowed
+        //    deferred tool must be declared eagerly.
+        // 2. Non-native model with `tools_enabled = { "tool_search", "call_tool", "mcp__srv__ping" }`:
+        //    both loader tools survive into bind_declarations -> target is omitted from wire & bound (stays deferred).
+        // 3. Same setup, but a `request/build` hook removes `call_tool` before bind_declarations ->
+        //    bind_declarations promotes the surviving explicitly allowed target to eager!
+        // 4. Same setup, but the `request/build` hook removes BOTH `call_tool` AND `mcp__srv__ping` ->
+        //    hook's explicit exclusion of the target is preserved!
+        // 5. No explicit allowlist (`tools_enabled = nil`), disabling both `tool_search` and `call_tool`:
+        //    must NOT promote deferred tools to eager on either non-native or native models.
+        let (
+            non_native_search_only_eager,
+            non_native_both_deferred,
+            non_native_hook_drops_call_tool_promotes_eager,
+            non_native_hook_excludes_target_stays_excluded,
+            non_native_disabled_wrappers_not_eager,
+            native_disabled_search_not_eager,
+        ): (bool, bool, bool, bool, bool, bool) = eval(
+            &h,
+            r#"
+            local non_native = { id = "plain", provider = "nat" }
+            local native = { id = "tu", provider = "nat", tool_update = "addition_only" }
+            local function find_decl(list, name)
+                for _, d in ipairs(list) do
+                    if d.name == name then return d end
+                end
+                return nil
+            end
+            local function filter_out(list, drop)
+                local out = {}
+                for _, d in ipairs(list) do
+                    if not drop[d.name] then out[#out + 1] = d end
+                end
+                return out
+            end
+
+            local orig_enabled = mare.config.tools_enabled
+            mare.config.tools_enabled = { "tool_search", "mcp__srv__ping" }
+            local d1 = T:definitions(non_native)
+            local b1, w1 = T:bind_declarations(d1, { model = non_native })
+            local case1 = b1["mcp__srv__ping"] ~= nil
+                and find_decl(w1, "mcp__srv__ping") ~= nil
+                and find_decl(w1, "mcp__srv__ping").defer_loading == nil
+
+            mare.config.tools_enabled = { "tool_search", "call_tool", "mcp__srv__ping" }
+            local d2 = T:definitions(non_native)
+            local b2, w2 = T:bind_declarations(d2, { model = non_native })
+            -- `definitions()` itself must be wire-ready (omitting deferred tools when wrappers exist).
+            local case2 = find_decl(d2, "mcp__srv__ping") == nil
+                and b2["mcp__srv__ping"] == nil
+                and find_decl(w2, "mcp__srv__ping") == nil
+
+            -- Simulate a `request/build` hook removing `call_tool` from request candidates.
+            local d2_no_call = filter_out(
+                T:definitions(non_native, nil, { include_deferred_candidates = true }),
+                { call_tool = true }
+            )
+            local b2_no_call, w2_no_call = T:bind_declarations(d2_no_call, { model = non_native })
+            local case3 = b2_no_call["mcp__srv__ping"] ~= nil
+                and find_decl(w2_no_call, "mcp__srv__ping") ~= nil
+                and find_decl(w2_no_call, "mcp__srv__ping").defer_loading == nil
+
+            -- Simulate a `request/build` hook removing BOTH `call_tool` and `mcp__srv__ping`.
+            local d2_excluded = filter_out(
+                T:definitions(non_native, nil, { include_deferred_candidates = true }),
+                { call_tool = true, ["mcp__srv__ping"] = true }
+            )
+            local b2_excluded, w2_excluded = T:bind_declarations(d2_excluded, { model = non_native })
+            local case4 = b2_excluded["mcp__srv__ping"] == nil and find_decl(w2_excluded, "mcp__srv__ping") == nil
+
+            mare.config.tools_enabled = orig_enabled
+            T:disable("tool_search")
+            T:disable("call_tool")
+            local d3 = T:definitions(non_native)
+            local b3, w3 = T:bind_declarations(d3, { model = non_native })
+            local case5 = find_decl(d3, "mcp__srv__ping") == nil
+                and b3["mcp__srv__ping"] == nil
+                and find_decl(w3, "mcp__srv__ping") == nil
+            local d4 = T:definitions(native)
+            local _, w4 = T:bind_declarations(d4, { model = native })
+            local p4 = find_decl(w4, "mcp__srv__ping")
+            local case6 = p4 ~= nil and p4.defer_loading == true
+            T:enable("tool_search")
+            T:enable("call_tool")
+            return case1, case2, case3, case4, case5, case6
+            "#,
+        )
+        .await;
+        assert!(
+            non_native_search_only_eager,
+            "non-native model with tools_enabled={{tool_search, target}} and no call_tool must expose target eagerly"
+        );
+        assert!(
+            non_native_both_deferred,
+            "non-native model with both tool_search and call_tool must keep deferred target deferred"
+        );
+        assert!(
+            non_native_hook_drops_call_tool_promotes_eager,
+            "removing call_tool in request/build must let bind_declarations promote explicitly allowed deferred target to eager"
+        );
+        assert!(
+            non_native_hook_excludes_target_stays_excluded,
+            "removing both call_tool and target in request/build must preserve hook exclusion of target"
+        );
+        assert!(
+            non_native_disabled_wrappers_not_eager,
+            "disabling tool_search+call_tool without an explicit allowlist must not promote deferred tools to eager on non-native models"
+        );
+        assert!(
+            native_disabled_search_not_eager,
+            "disabling tool_search without an explicit allowlist must not promote deferred tools to eager on native models"
+        );
+
+        // Exercise the final provider request after actual request/build hooks.
+        exec(&h, r#"
+            assert(C.cordis:get("llm"):set_model("nat/plain"))
+            mare.config.tools_enabled = { "tool_search", "call_tool", "mcp__srv__ping" }
+        "#).await;
+        for drop_target in [false, true] {
+            exec(&h, &format!(r#"
+                DROP_HOOK = C.cordis:on("request/build", function(req)
+                    local kept = {{}}
+                    for _, d in ipairs(req.tools or {{}}) do
+                        if d.name ~= "call_tool" and not ({} and d.name == "mcp__srv__ping") then
+                            kept[#kept + 1] = d
+                        end
+                    end
+                    req.tools = kept
+                    return req
+                end)
+            "#, drop_target)).await;
+            let result = h.prompt("hook changes loader", json!({})).await.unwrap();
+            assert!(result["error"].is_null(), "{result}");
+            exec(&h, "DROP_HOOK(); DROP_HOOK = nil").await;
+            let captured: Value = serde_json::from_str(&std::fs::read_to_string(&req_capture).unwrap()).unwrap();
+            let raw = captured["raw"].as_array().unwrap();
+            let ping = raw.iter().find(|d| d["name"] == "mcp__srv__ping");
+            assert_eq!(ping.is_none(), drop_target, "{captured}");
+            if let Some(ping) = ping {
+                assert_ne!(ping["defer_loading"], true, "{captured}");
+            }
+        }
+        h.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn type_registrations_do_not_cross_same_host_session_replacement() {
     local(async {
         let env = TestEnv::new().await;

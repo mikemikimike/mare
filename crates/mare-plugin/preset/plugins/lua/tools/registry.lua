@@ -603,17 +603,44 @@ return function(D)
 		return out
 	end
 
+	local function loader_tools(list)
+		local search, call = false, false
+		for _, declaration in ipairs(list or {}) do
+			if type(declaration) == "table" and declaration.type ~= "hosted" then
+				search = search or declaration.name == "tool_search"
+				call = call or declaration.name == "call_tool"
+			end
+		end
+		return search, call
+	end
+
+	local function declaration_mode(record, model, search, call)
+		if record.definition.exposure ~= "deferred" then
+			return "eager"
+		end
+		if native_tool_update(model) then
+			return record.explicit_allow and not search and "eager" or "defer"
+		end
+		if record.named or (record.explicit_allow and not (search and call)) then
+			return "eager"
+		end
+		return "omit"
+	end
+
 	--- definitions(model, names?, opts?) -> request tool list
 	function tools.definitions(_, _, model, names, opts)
 		local mode = edit_mode(model)
 		local admit_ctx = admission_context(model, mode, opts)
+		local enabled_tools = mare.config.tools_enabled
 		local out = {}
 		for _, n in ipairs(order) do
 			local d = registry[n]
+			local explicitly_allowed = (names ~= nil and table.find(names, n) ~= nil)
+				or (type(enabled_tools) == "table" and table.find(enabled_tools, n) ~= nil)
 			local ok = not excluded(n) and (not tool_allowed or tool_allowed(n))
 			if d.exposure == "nested" and not names then
 				ok = false
-			elseif not names and d.exposure == "deferred" and not native_tool_update(model) then
+			elseif not explicitly_allowed and d.exposure == "deferred" and not native_tool_update(model) then
 				ok = false
 			end
 			if names and not table.find(names, n) then
@@ -638,17 +665,17 @@ return function(D)
 					end
 					schema = compile_schema(n, params, d.param_order)
 				end
-				local defer_loading = d.exposure == "deferred" and native_tool_update(model)
 				local declaration = {
 					name = n,
 					description = desc,
 					parameters = schema:value(),
-					defer_loading = defer_loading and true or nil,
 				}
 				declarations[declaration] = {
 					schema = schema,
 					definition = d,
 					version = d._version,
+					explicit_allow = explicitly_allowed,
+					named = names ~= nil,
 					model = model,
 					edit_mode = mode,
 					step_id = opts and opts.step_id or nil,
@@ -658,7 +685,16 @@ return function(D)
 				out[#out + 1] = declaration
 			end
 		end
-		return out
+		local search, call = loader_tools(out)
+		local result = {}
+		for _, declaration in ipairs(out) do
+			local mode = declaration_mode(declarations[declaration], model, search, call)
+			if mode ~= "omit" or (opts and opts.include_deferred_candidates) then
+				declaration.defer_loading = (mode == "defer" or mode == "omit") and true or nil
+				result[#result + 1] = declaration
+			end
+		end
+		return result
 	end
 
 	-- Bind the exact request declarations after request/build hooks. A hook may select or
@@ -666,6 +702,7 @@ return function(D)
 	function tools.bind_declarations(_, _, list, opts)
 		local llm_svc = D.svc.llm
 		local default_model = (opts and opts.model) or (llm_svc and llm_svc:current()) or nil
+		local search, call = loader_tools(list)
 		local bound, wire = {}, {}
 		for _, declaration in ipairs(list or {}) do
 			if type(declaration) == "table" and declaration.type == "hosted" then
@@ -703,6 +740,10 @@ return function(D)
 			if not ok or schema:fingerprint() ~= record.schema:fingerprint() then
 				error("changed or invalid tool schema: " .. tostring(declaration.name))
 			end
+			local mode = declaration_mode(record, bound_model, search, call)
+			if mode == "omit" then
+				goto continue_bind
+			end
 			local token = {}
 			bindings[token] = {
 				schema = record.schema,
@@ -715,12 +756,11 @@ return function(D)
 				session_generation = admit_ctx.session and admit_ctx.session.session_epoch or record.session_generation,
 			}
 			bound[declaration.name] = token
-			local defer_loading = record.definition.exposure == "deferred" and native_tool_update(bound_model)
 			wire[#wire + 1] = {
 				name = declaration.name,
 				description = declaration.description,
 				parameters = record.schema:value(),
-				defer_loading = defer_loading and true or nil,
+				defer_loading = mode == "defer" and true or nil,
 			}
 			::continue_bind::
 		end
