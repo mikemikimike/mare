@@ -455,3 +455,104 @@ fn stale_deletion_rolls_back_if_the_source_returns_after_sql_delete() {
         assert!(shared.lock().unwrap().unsupported().is_empty());
     }
 }
+
+#[test]
+fn list_checked_drops_compressed_unsupported_sibling_without_failing() {
+    let dir = OwnedTempDir::new();
+    let good = dir.path().join("--w--/good.jsonl");
+    let bad_plain = dir.path().join("--w--/bad.jsonl");
+    let bad_gz = crate::compression::compressed_path(&bad_plain);
+    append(&good, &[header("good", "/w")]);
+    append(&bad_plain, &[header("bad", "/w")]);
+    let mut index = Index::open(dir.path()).unwrap();
+    index.ensure_built().unwrap();
+
+    std::fs::remove_file(&bad_plain).unwrap();
+    {
+        let mut enc =
+            flate2::write::GzEncoder::new(std::fs::File::create(&bad_gz).unwrap(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, b"{\"type\":\"session\",\"version\":99,\"session_id\":\"bad\"}\n").unwrap();
+        enc.finish().unwrap();
+    }
+
+    let query = Query { kinds: Kinds::Any, ..Default::default() };
+    let (rows, total) = index.list_checked(&query).unwrap();
+    assert_eq!(ids(&rows), ["good"]);
+    assert_eq!(total, 1);
+    assert_eq!(index.unsupported(), [norm(&bad_gz)]);
+}
+
+#[test]
+fn list_checked_keeps_listing_usable_on_persistent_per_file_refresh_error() {
+    let dir = OwnedTempDir::new();
+    let good = dir.path().join("--w--/good.jsonl");
+    let broken = dir.path().join("--w--/broken.jsonl");
+    append(&good, &[header("good", "/w")]);
+    append(&broken, &[header("broken", "/w")]);
+    let mut index = Index::open(dir.path()).unwrap();
+    index.ensure_built().unwrap();
+
+    // Corrupt the header of `broken.jsonl` so `update_with_change` persistently errors.
+    std::fs::write(&broken, "{broken json header\n").unwrap();
+
+    let query = Query { kinds: Kinds::Any, ..Default::default() };
+    let (rows, total) = index.list_checked(&query).unwrap();
+    assert_eq!(total, 2);
+    assert!(rows.iter().any(|r| r.session_id == "good"), "good session must still be listed: {rows:?}");
+}
+
+#[test]
+fn list_checked_propagates_database_errors_instead_of_swallowing_them() {
+    let dir = OwnedTempDir::new();
+    let session = dir.path().join("--w--/s.jsonl");
+    append(&session, &[header("s", "/w")]);
+    let mut index = Index::open(dir.path()).unwrap();
+    index.ensure_built().unwrap();
+
+    // Mutate the file so `list_checked` attempts `update_with_change`, and inject a SQLite write error.
+    append(&session, &[user("1", "new msg", 1)]);
+    index
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER fail_sessions_insert BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected db write failure'); END;",
+        )
+        .unwrap();
+
+    let err = index.list_checked(&Query { kinds: Kinds::Any, ..Default::default() }).unwrap_err();
+    assert!(
+        err.chain().any(|c| c.downcast_ref::<rusqlite::Error>().is_some()),
+        "database errors must propagate from list_checked: {err:#}"
+    );
+    assert!(format!("{err:#}").contains("injected db write failure"), "{err:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn list_checked_keeps_listing_usable_when_one_transcript_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(std::path::PathBuf, std::fs::Permissions);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, self.1.clone());
+        }
+    }
+
+    let dir = OwnedTempDir::new();
+    let good = dir.path().join("--w--/good.jsonl");
+    let locked = dir.path().join("--w--/locked.jsonl");
+    append(&good, &[header("good", "/w")]);
+    append(&locked, &[header("locked", "/w")]);
+    let mut index = Index::open(dir.path()).unwrap();
+    index.ensure_built().unwrap();
+
+    // Mutate `locked.jsonl` so `list_checked` attempts to refresh it, then deny read access.
+    append(&locked, &[user("1", "hidden", 1)]);
+    let original_perms = std::fs::metadata(&locked).unwrap().permissions();
+    let _guard = RestorePermissions(locked.clone(), original_perms);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (rows, total) = index.list_checked(&Query { kinds: Kinds::Any, ..Default::default() }).unwrap();
+    assert_eq!(total, 2);
+    assert!(rows.iter().any(|r| r.session_id == "good"), "good session must remain visible: {rows:?}");
+}

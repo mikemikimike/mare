@@ -405,3 +405,282 @@ fn reverse_read_from_compaction_works_on_compressed_session_with_compaction() {
     let ids: Vec<_> = tail.entries.iter().filter_map(|e| e["entry_id"].as_str()).collect();
     assert_eq!(ids, vec!["m2", "c1", "m3"]);
 }
+
+#[test]
+fn cold_compression_and_materialization_preserve_committed_prefix_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("2026-01-01T00-00-00_uncomm.jsonl");
+    let gz = compressed_path(&path);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&path).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"uncomm","cwd":"/w"}), true).unwrap();
+    writer
+        .append(&json!({"type":"message","entry_id":"m1","message":{"role":"user","content":"committed"}}), true)
+        .unwrap();
+    let durable_len = crate::lock::read_committed_prefix(&path).unwrap().unwrap().len;
+    writer
+        .append(&json!({"type":"message","entry_id":"m2","message":{"role":"user","content":"uncommitted"}}), false)
+        .unwrap();
+    drop(writer);
+
+    assert!(std::fs::metadata(&path).unwrap().len() > durable_len);
+    assert_eq!(read_fork_snapshot(&path, Some("uncomm")).unwrap().len(), 2);
+
+    set_age(&path, ten_days);
+    assert_eq!(
+        compress_file_if_cold(&path, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::Compressed
+    );
+    assert!(!path.exists() && gz.is_file());
+
+    // Uncommitted tail beyond the valid commit watermark must not become forkable after compression.
+    let compressed_fork = read_fork_snapshot(&gz, Some("uncomm")).unwrap();
+    assert_eq!(compressed_fork.len(), 2, "uncommitted tail leaked after compression: {compressed_fork:?}");
+
+    // Materializing back to plain .jsonl must also preserve the durable commit boundary.
+    let reopened = SessionFile::open_existing(&gz, None).unwrap();
+    drop(reopened);
+    assert!(path.is_file() && !gz.exists());
+    let materialized_fork = read_fork_snapshot(&path, Some("uncomm")).unwrap();
+    assert_eq!(materialized_fork.len(), 2, "uncommitted tail leaked after materialization: {materialized_fork:?}");
+}
+
+#[test]
+fn cold_compression_and_materialization_preserve_zero_length_commit_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("2026-01-01T00-00-00_zero.jsonl");
+    let gz = compressed_path(&path);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&path).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"zero","cwd":"/w"}), false).unwrap();
+    drop(writer);
+    assert_eq!(crate::lock::read_committed_prefix(&path).unwrap().unwrap().len, 0);
+    assert!(read_fork_snapshot(&path, Some("zero")).is_err());
+
+    set_age(&path, ten_days);
+    assert_eq!(
+        compress_file_if_cold(&path, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::Compressed
+    );
+    assert!(
+        read_fork_snapshot(&gz, Some("zero")).is_err(),
+        "zero-length commit must not become forkable after compression"
+    );
+
+    let reopened = SessionFile::open_existing(&gz, None).unwrap();
+    drop(reopened);
+    assert!(
+        read_fork_snapshot(&path, Some("zero")).is_err(),
+        "zero-length commit must not become forkable after materialization"
+    );
+}
+
+#[test]
+fn corrupt_commit_marker_blocks_cold_compression_and_materialization_without_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_corruptcm.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"corruptcm","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), false).unwrap();
+    drop(writer);
+
+    std::fs::write(crate::lock::commit_path(&plain), b"corrupt-commit").unwrap();
+    set_age(&plain, ten_days);
+    assert_eq!(
+        compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::SkippedInvalid
+    );
+    assert!(plain.is_file() && !gz.exists(), "corrupt commit must leave plain file untouched");
+
+    // Same for compressed log whose commit marker was corrupted: materialize/open must refuse.
+    write_gz(
+        &gz,
+        &[
+            json!({"type":"session","version":3,"session_id":"corruptgz","cwd":"/w"}),
+            json!({"type":"message","entry_id":"m1"}),
+        ],
+    );
+    std::fs::remove_file(&plain).unwrap();
+    std::fs::write(crate::lock::commit_path(&plain), b"corrupt-commit").unwrap();
+    assert!(SessionFile::open_existing(&gz, None).is_err());
+    assert!(read_fork_snapshot(&gz, Some("corruptgz")).is_err());
+    assert!(!plain.exists(), "must not materialize or promote when commit marker is corrupt");
+}
+
+#[test]
+fn interrupted_materialization_with_both_files_preserves_gz_commit_boundary_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_inter.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"inter","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), true).unwrap();
+    let durable_len = crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len;
+    writer.append(&json!({"type":"message","entry_id":"m2"}), false).unwrap();
+    drop(writer);
+    set_age(&plain, ten_days);
+
+    assert_eq!(
+        compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::Compressed
+    );
+    // Simulate an interrupted materialization: `.jsonl` was decoded onto disk before `.commit`
+    // was rebound from `.jsonl.gz` and before `.jsonl.gz` was unlinked.
+    {
+        let gz_file = File::open(&gz).unwrap();
+        let mut dec = flate2::read::GzDecoder::new(&gz_file);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut buf).unwrap();
+        std::fs::write(&plain, buf).unwrap();
+    }
+
+    let reopened = SessionFile::open_existing(&plain, None).unwrap();
+    drop(reopened);
+    assert!(!gz.exists(), "superseded .jsonl.gz must be cleaned up after recovering interrupted materialization");
+    let point = crate::lock::read_committed_prefix(&plain).unwrap().unwrap();
+    assert_eq!(point.len, durable_len, "must preserve gz commit boundary instead of promoting m2");
+    assert_eq!(read_fork_snapshot(&plain, Some("inter")).unwrap().len(), 2);
+}
+
+#[test]
+fn compress_commit_rebind_failure_cleans_up_gz_and_preserves_plain_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_rebindfail.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"rebindfail","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), true).unwrap();
+    let durable_len = crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len;
+    writer.append(&json!({"type":"message","entry_id":"m2"}), false).unwrap();
+    drop(writer);
+    set_age(&plain, ten_days);
+
+    crate::lock::FAIL_COMMIT_WRITE.with(|c| c.set(1));
+    assert!(compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).is_err());
+    assert!(plain.is_file(), "plain .jsonl must remain on disk when .commit rebind fails");
+    assert!(!gz.exists(), "newly persisted .jsonl.gz must be rolled back if .commit rebind fails");
+    assert_eq!(crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len, durable_len);
+    assert_eq!(read_fork_snapshot(&plain, Some("rebindfail")).unwrap().len(), 2);
+
+    // Missing compressed path must not create an orphan lock file when probing fork snapshot.
+    let missing_gz = dir.path().join("2026-01-01T00-00-00_missing.jsonl.gz");
+    assert!(read_fork_snapshot(&missing_gz, None).is_err());
+    assert!(!lock_path(&missing_gz).exists(), "probing missing .jsonl.gz must not leave an orphan lock file");
+}
+
+#[test]
+fn compress_post_publish_commit_error_keeps_gz_and_preserves_commit_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_postfail.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"postfail","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), true).unwrap();
+    let durable_len = crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len;
+    writer.append(&json!({"type":"message","entry_id":"m2"}), false).unwrap();
+    drop(writer);
+    set_age(&plain, ten_days);
+
+    crate::lock::FAIL_AFTER_COMMIT_WRITE.with(|c| c.set(1));
+    assert!(compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).is_err());
+
+    assert!(plain.is_file(), "plain .jsonl must stay on disk when post-publish commit step fails");
+    assert!(gz.is_file(), "published .jsonl.gz must stay on disk once .commit points to it");
+    let gz_id = crate::lock::file_id(&File::open(&gz).unwrap()).unwrap();
+    let point = crate::lock::read_committed_prefix(&plain).unwrap().unwrap();
+    assert_eq!((point.dev, point.ino), gz_id);
+    assert_eq!(point.len, durable_len);
+
+    assert_eq!(read_fork_snapshot(&plain, Some("postfail")).unwrap().len(), 2);
+    assert_eq!(read_fork_snapshot(&gz, Some("postfail")).unwrap().len(), 2);
+
+    let reopened = SessionFile::open_existing(&plain, None).unwrap();
+    drop(reopened);
+    assert!(!gz.exists(), "reopening plain session must unlink superseded .jsonl.gz");
+    let after = crate::lock::read_committed_prefix(&plain).unwrap().unwrap();
+    assert_eq!(after.len, durable_len, "recovery must preserve durable_len and never promote m2");
+    assert_eq!(read_fork_snapshot(&plain, Some("postfail")).unwrap().len(), 2);
+}
+
+#[test]
+fn dual_files_commit_to_gz_selects_gz_for_forks_and_preserves_boundary_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_dualgz.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"dualgz","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), true).unwrap();
+    let durable_len = crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len;
+    writer.append(&json!({"type":"message","entry_id":"m2"}), false).unwrap();
+    drop(writer);
+    let plain_bytes = std::fs::read(&plain).unwrap();
+    set_age(&plain, ten_days);
+
+    assert_eq!(
+        compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::Compressed
+    );
+    // Simulate stale/partially materialized `.jsonl` alongside `.jsonl.gz` while `.commit -> gz`.
+    std::fs::write(&plain, &plain_bytes).unwrap();
+
+    assert_eq!(read_fork_snapshot(&plain, Some("dualgz")).unwrap().len(), 2);
+    assert_eq!(read_fork_snapshot(&gz, Some("dualgz")).unwrap().len(), 2);
+
+    let reopened = SessionFile::open_existing(&plain, None).unwrap();
+    drop(reopened);
+    assert!(!gz.exists());
+    assert_eq!(crate::lock::read_committed_prefix(&plain).unwrap().unwrap().len, durable_len);
+    assert_eq!(read_fork_snapshot(&plain, Some("dualgz")).unwrap().len(), 2);
+}
+
+#[test]
+fn dual_files_commit_to_plain_selects_plain_for_forks_and_cleans_stale_gz_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("2026-01-01T00-00-00_dualplain.jsonl");
+    let gz = compressed_path(&plain);
+    let ten_days = Duration::from_secs(10 * 24 * 60 * 60);
+
+    let mut writer = SessionFile::create_new(&plain).unwrap();
+    writer.append(&json!({"type":"session","version":3,"session_id":"dualplain","cwd":"/w"}), true).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m1"}), true).unwrap();
+    drop(writer);
+    set_age(&plain, ten_days);
+
+    assert_eq!(
+        compress_file_if_cold(&plain, crate::compression::DEFAULT_MIN_AGE).unwrap(),
+        CompressionOutcome::Compressed
+    );
+
+    let mut writer = SessionFile::open_existing(&gz, None).unwrap();
+    writer.append(&json!({"type":"message","entry_id":"m2"}), true).unwrap();
+    drop(writer);
+
+    // Plant a stale `.jsonl.gz` sibling while `.commit` already points to `plain` (`needs_commit_point == false`).
+    write_gz(
+        &gz,
+        &[
+            json!({"type":"session","version":3,"session_id":"dualplain","cwd":"/w"}),
+            json!({"type":"message","entry_id":"m1"}),
+        ],
+    );
+
+    let fork_entries = read_fork_snapshot(&gz, Some("dualplain")).unwrap();
+    assert_eq!(fork_entries.len(), 3, "fork read must follow .commit to plain and observe m2");
+
+    let reopened = SessionFile::open_existing(&plain, None).unwrap();
+    drop(reopened);
+    assert!(!gz.exists(), "open_existing must remove stale .jsonl.gz even when needs_commit_point is false");
+}

@@ -659,18 +659,26 @@ impl Index {
             let mut preserved_sibling_seq = false;
             if let Some(o) = other {
                 let other_path = Path::new(&o);
-                let other_has_id = match scan::session_id(other_path) {
-                    Ok(other_id) => other_id.as_deref() == Some(row.session_id.as_str()),
-                    Err(e) => {
-                        let detail = format!("{e:#}");
-                        let unavailable_or_invalid = detail.contains(crate::UNSUPPORTED_VERSION)
-                            || detail.contains(crate::CORRUPT)
-                            || e.chain().any(|cause| {
-                                cause
-                                    .downcast_ref::<std::io::Error>()
-                                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                            });
-                        if unavailable_or_invalid { false } else { return Err(e) }
+                let same_logical_session =
+                    norm(&crate::compression::plain_path(other_path)) == norm(&crate::compression::plain_path(path));
+                let same_shadowed_sibling =
+                    same_logical_session && crate::compression::should_skip_compressed_sibling(other_path);
+                let other_has_id = if same_shadowed_sibling {
+                    false
+                } else {
+                    match scan::session_id(other_path) {
+                        Ok(other_id) => other_id.as_deref() == Some(row.session_id.as_str()),
+                        Err(e) => {
+                            let detail = format!("{e:#}");
+                            let unavailable_or_invalid = detail.contains(crate::UNSUPPORTED_VERSION)
+                                || detail.contains(crate::CORRUPT)
+                                || e.chain().any(|cause| {
+                                    cause
+                                        .downcast_ref::<std::io::Error>()
+                                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                                });
+                            if unavailable_or_invalid { false } else { return Err(e) }
+                        }
                     }
                 };
                 if other_has_id {
@@ -689,7 +697,7 @@ impl Index {
                 // Compression or materialization transitions `.jsonl` <-> `.jsonl.gz` for the same
                 // logical session: preserve its `seq` and live metadata so `/resume` does not jump.
                 if old.is_none()
-                    && crate::compression::plain_path(other_path) == crate::compression::plain_path(path)
+                    && same_logical_session
                     && let Some(prev) = by_path(&tx, &o)?
                 {
                     row.seq = prev.seq;
@@ -723,7 +731,7 @@ impl Index {
         anyhow::bail!("session file {} changed before its index row was committed; try again", path.display())
     }
 
-    /// Drop a session's row (its file was deleted), with its sub-agents' rows.
+    /// Drop a session's row (its file was deleted), with its owned sub-agent descendants' rows.
     pub fn remove(&mut self, id: Option<&str>, path: Option<&Path>) -> Result<()> {
         self.remove_with_change(id, path).map(|_| ())
     }
@@ -731,12 +739,43 @@ impl Index {
     fn remove_with_change(&mut self, id: Option<&str>, path: Option<&Path>) -> Result<usize> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut removed = 0;
+        let mut resolved_id = id.filter(|s| !s.is_empty()).map(str::to_string);
         if let Some(p) = path {
-            removed += tx.execute("DELETE FROM sessions WHERE path = ?1", [norm(p)])?;
+            let candidates: Vec<String> = if crate::compression::is_session_path(p) {
+                let plain = crate::compression::plain_path(p);
+                let gz = crate::compression::compressed_path(&plain);
+                vec![norm(p), norm(&plain), norm(&gz)]
+            } else {
+                vec![norm(p)]
+            };
+            if resolved_id.is_none() {
+                for candidate in &candidates {
+                    if let Some(found_id) = tx
+                        .query_row("SELECT session_id FROM sessions WHERE path = ?1", [candidate], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .optional()?
+                    {
+                        resolved_id = Some(found_id);
+                        break;
+                    }
+                }
+            }
+            for candidate in candidates {
+                removed += tx.execute("DELETE FROM sessions WHERE path = ?1", [candidate])?;
+            }
         }
-        if let Some(id) = id {
+        if let Some(id) = resolved_id {
             removed += tx.execute(
-                "DELETE FROM sessions WHERE session_id = ?1 OR (kind = 'agent' AND parent_session_id = ?1)",
+                "WITH RECURSIVE descendants(session_id) AS (
+                    SELECT ?1
+                    UNION
+                    SELECT s.session_id
+                    FROM sessions s
+                    JOIN descendants d ON s.parent_session_id = d.session_id
+                    WHERE s.kind = 'agent'
+                )
+                DELETE FROM sessions WHERE session_id IN (SELECT session_id FROM descendants)",
                 [id],
             )?;
         }
@@ -748,7 +787,8 @@ impl Index {
     /// `None` means the source changed and the deletion was rolled back; callers retry it.
     fn remove_path_if_watermark(
         &mut self,
-        path: &Path,
+        row_path: &Path,
+        source_path: &Path,
         expected: SessionWatermark,
         source: Option<scan::SourceGeneration>,
     ) -> Result<Option<usize>> {
@@ -757,7 +797,7 @@ impl Index {
             "DELETE FROM sessions WHERE path = ?1 AND indexed_len = ?2 AND indexed_mtime = ?3 \
              AND indexed_dev = ?4 AND indexed_ino = ?5 AND indexed_lock_dev = ?6 \
              AND indexed_lock_ino = ?7 AND indexed_lock_len = ?8",
-            params![norm(path), expected.0, expected.1, expected.2, expected.3, expected.4, expected.5, expected.6],
+            params![norm(row_path), expected.0, expected.1, expected.2, expected.3, expected.4, expected.5, expected.6],
         )?;
         #[cfg(test)]
         AFTER_STALE_DELETE.with(|slot| {
@@ -768,8 +808,8 @@ impl Index {
         // Keep the old row, including its order and checkpoint, if the source changed
         // during deletion. A separate index writer is fenced by the watermark predicate.
         let unchanged = match source {
-            Some(expected) => scan::source_generation(path).is_ok_and(|current| current == expected),
-            None => path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            Some(expected) => scan::source_generation(source_path).is_ok_and(|current| current == expected),
+            None => source_path.metadata().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
         };
         if !unchanged {
             return Ok(None); // dropping the transaction restores the old row
@@ -802,19 +842,24 @@ impl Index {
             for row in &rows {
                 let path = Path::new(&row.path);
                 let stamp = crate::stamp(path);
-                if stamp.as_ref().is_ok_and(|s| {
-                    s.len as i64 == row.indexed_len
-                        && s.mtime_ns as i64 == row.indexed_mtime
-                        && s.dev as i64 == row.indexed_dev
-                        && s.ino as i64 == row.indexed_ino
-                }) && scan::rollback_revision(path).is_ok_and(|revision| {
-                    revision == (row.indexed_lock_dev, row.indexed_lock_ino, row.indexed_lock_len)
-                }) {
+                if !crate::compression::should_skip_compressed_sibling(path)
+                    && stamp.as_ref().is_ok_and(|s| {
+                        s.len as i64 == row.indexed_len
+                            && s.mtime_ns as i64 == row.indexed_mtime
+                            && s.dev as i64 == row.indexed_dev
+                            && s.ino as i64 == row.indexed_ino
+                    })
+                    && scan::rollback_revision(path).is_ok_and(|revision| {
+                        revision == (row.indexed_lock_dev, row.indexed_lock_ino, row.indexed_lock_len)
+                    })
+                {
                     continue;
                 }
                 // If a session was compressed or materialized between index updates, refresh the
                 // surviving sibling representation in place so it never disappears from listings.
-                let target = if stamp.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                let target = if stamp.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    || crate::compression::should_skip_compressed_sibling(path)
+                {
                     crate::compression::resolve_existing_path(path).unwrap_or_else(|| path.to_path_buf())
                 } else {
                     path.to_path_buf()
@@ -829,6 +874,7 @@ impl Index {
                             before_stale_delete();
                             let removed = self.remove_path_if_watermark(
                                 path,
+                                target,
                                 (
                                     row.indexed_len,
                                     row.indexed_mtime,
@@ -844,12 +890,37 @@ impl Index {
                                 self.unsupported.insert(target.to_string_lossy().into_owned());
                             } else {
                                 self.unsupported.remove(&row.path);
-                                self.update_with_change(target, None)?;
+                                match self.update_with_change(target, None) {
+                                    Ok(_) => {}
+                                    Err(update_err)
+                                        if update_err
+                                            .chain()
+                                            .any(|c| c.downcast_ref::<rusqlite::Error>().is_some()) =>
+                                    {
+                                        return Err(update_err);
+                                    }
+                                    Err(update_err) if update_err.to_string().contains(crate::UNSUPPORTED_VERSION) => {
+                                        self.unsupported.insert(target.to_string_lossy().into_owned());
+                                    }
+                                    Err(_) => {}
+                                }
                             }
                         }
                         changed = true;
                     }
-                    Err(_) => changed = true,
+                    Err(e) => {
+                        if e.chain().any(|c| c.downcast_ref::<rusqlite::Error>().is_some()) {
+                            return Err(e);
+                        }
+                        let msg = e.to_string();
+                        let transient = msg.contains("changed while")
+                            || msg.contains("changed repeatedly")
+                            || msg.contains("changed before")
+                            || scan::source_generation(target).ok() != observed;
+                        if transient {
+                            changed = true;
+                        }
+                    }
                 }
             }
             if !changed {

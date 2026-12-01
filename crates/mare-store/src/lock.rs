@@ -61,6 +61,8 @@ thread_local! {
     pub(crate) static FAIL_SYNC_DIR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SYNC_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FAIL_IDENTITY_EIO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FAIL_COMMIT_WRITE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FAIL_AFTER_COMMIT_WRITE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -153,12 +155,10 @@ pub(crate) fn read_committed_prefix(path: &Path) -> std::io::Result<Option<Commi
 }
 
 pub(crate) fn write_committed_prefix(path: &Path, file: &File, len: u64) -> std::io::Result<()> {
+    #[cfg(test)]
+    take_injected_failure(&FAIL_COMMIT_WRITE, "injected commit marker write failure")?;
     let (dev, ino) = file_id(file)?;
-    let lock = match crate::stamp(&lock_path(path)) {
-        Ok(stamp) => (stamp.dev, stamp.ino, stamp.len),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (0, 0, 0),
-        Err(error) => return Err(error),
-    };
+    let lock = lock_stamp(path)?;
     let mut marker = Vec::with_capacity(56);
     marker.extend_from_slice(COMMIT_MAGIC);
     marker.extend_from_slice(&dev.to_le_bytes());
@@ -167,7 +167,26 @@ pub(crate) fn write_committed_prefix(path: &Path, file: &File, len: u64) -> std:
     marker.extend_from_slice(&lock.0.to_le_bytes());
     marker.extend_from_slice(&lock.1.to_le_bytes());
     marker.extend_from_slice(&lock.2.to_le_bytes());
-    mare_shared::paths::write_atomic(&commit_path(path), &marker, mare_shared::paths::WriteMode::Private)
+    mare_shared::paths::write_atomic(&commit_path(path), &marker, mare_shared::paths::WriteMode::Private)?;
+    #[cfg(test)]
+    take_injected_failure(&FAIL_AFTER_COMMIT_WRITE, "injected post-publish commit write failure")?;
+    Ok(())
+}
+
+pub(crate) fn lock_stamp(path: &Path) -> std::io::Result<(u64, u64, u64)> {
+    match crate::stamp(&lock_path(path)) {
+        Ok(stamp) => Ok((stamp.dev, stamp.ino, stamp.len)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((0, 0, 0)),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn commit_point_matches_handles(
+    file: &File,
+    point: CommittedPrefix,
+    lock: (u64, u64, u64),
+) -> std::io::Result<bool> {
+    Ok(file_id(file)? == (point.dev, point.ino) && lock == (point.lock_dev, point.lock_ino, point.revision))
 }
 
 fn clear_rollback_marker(path: &Path) -> std::io::Result<()> {
