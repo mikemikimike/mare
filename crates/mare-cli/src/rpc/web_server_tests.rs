@@ -3802,6 +3802,38 @@ return {
             .await;
             assert!(missing_immut.starts_with("HTTP/1.1 404"), "{missing_immut}");
 
+            // 7b. `is_panel_entry` 200 OK & 304 Not Modified emit sandbox CSP + `X-Frame-Options: SAMEORIGIN`.
+            let panel_200 = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/panels/overview.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (p200_head, _) = split_http_head_body(&panel_200);
+            assert!(p200_head.starts_with("HTTP/1.1 200"), "{p200_head}");
+            assert_eq!(
+                header_value(&p200_head, "content-security-policy").as_deref(),
+                Some("sandbox allow-scripts; frame-ancestors 'self'")
+            );
+            assert_eq!(header_value(&p200_head, "x-frame-options").as_deref(), Some("SAMEORIGIN"));
+            let panel_etag = header_value(&p200_head, "etag").expect("panel etag");
+
+            let panel_304 = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/panels/overview.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: {panel_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (p304_head, _) = split_http_head_body(&panel_304);
+            assert!(p304_head.starts_with("HTTP/1.1 304"), "{p304_head}");
+            assert_eq!(
+                header_value(&p304_head, "content-security-policy").as_deref(),
+                Some("sandbox allow-scripts; frame-ancestors 'self'")
+            );
+            assert_eq!(header_value(&p304_head, "x-frame-options").as_deref(), Some("SAMEORIGIN"));
+
             // 8. Non-loopback plain HTTP refuses panel entries (403), while non-loopback TLS allows them (200)
             let remote_bind: SocketAddr = "192.0.2.10:8443".parse().unwrap();
             let remote_peer: SocketAddr = "192.0.2.99:54321".parse().unwrap();
@@ -3884,6 +3916,618 @@ return {
 
             tokio::time::timeout(Duration::from_secs(3), srv.shutdown()).await.unwrap();
             tokio::time::timeout(Duration::from_secs(3), rpc.manager.shutdown_all()).await.unwrap();
+            drop(guard);
+        })
+        .await;
+}
+
+async fn read_reply_collecting_notifs(
+    cr: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    id: u64,
+) -> (J, Vec<J>) {
+    let mut notifs = Vec::new();
+    loop {
+        let msg =
+            tokio::time::timeout(Duration::from_secs(5), rpc_read(cr)).await.expect("timed out waiting for RPC reply");
+        if msg.get("id").and_then(J::as_u64) == Some(id) {
+            return (msg, notifs);
+        }
+        notifs.push(msg);
+    }
+}
+
+async fn next_notification(cr: &mut BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>, method: &str) -> J {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = rpc_read(cr).await;
+            if msg.get("method").and_then(J::as_str) == Some(method) {
+                return msg;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for notification `{method}`"))
+}
+
+#[tokio::test]
+async fn runtime_register_panel_lifecycle_disposer_cleanup_and_conflict() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_dir, _guard, rpc, mut cr, mut cw, task, _sid) = setup_web_rpc(json!({
+                "model": "faux/echo",
+                "plugins": { "permissions": { "enabled": false } },
+            }))
+            .await;
+
+            let asset_dir = _dir.path().join("rt-panel-assets");
+            std::fs::create_dir_all(&asset_dir).unwrap();
+            std::fs::write(asset_dir.join("index.html"), "<html>shell</html>").unwrap();
+            std::fs::write(asset_dir.join("panel.html"), "<html>panel</html>").unwrap();
+
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocol_version": mare_protocol::PROTOCOL_VERSION, "capabilities": {} }
+                }),
+            )
+            .await;
+            let (init_r, init_notifs) = read_reply_collecting_notifs(&mut cr, 1).await;
+            assert!(init_r["error"].is_null(), "{init_r}");
+            assert!(
+                !init_notifs.iter().any(|n| n["method"].as_str().is_some_and(|m| m.starts_with("webserver/"))),
+                "no spurious webserver/* notifications may fire before/during initialize: {init_notifs:?}"
+            );
+
+            // Register runtime assets, emitting `webserver/assets-changed`.
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "webserver.register_assets",
+                    "params": { "dir": asset_dir, "prefix": "/rt-panels" }
+                }),
+            )
+            .await;
+            let (r_assets, n_assets) = read_reply_collecting_notifs(&mut cr, 2).await;
+            assert!(r_assets["error"].is_null(), "{r_assets}");
+            let assets_notif = match n_assets.iter().find(|m| m["method"] == "webserver/assets-changed").cloned() {
+                Some(m) => m,
+                None => next_notification(&mut cr, "webserver/assets-changed").await,
+            };
+            assert_eq!(assets_notif["params"]["prefix"], "/rt-panels");
+
+            // Register runtime panel, emitting `webserver/panels-changed`.
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "webserver.register_panel",
+                    "params": {
+                        "panel_id": "inspector",
+                        "title": "Runtime Inspector",
+                        "slot": "sidebar",
+                        "entry": "panel.html",
+                        "scope": "host",
+                        "order": 15
+                    }
+                }),
+            )
+            .await;
+            let (r_panel, n_panels) = read_reply_collecting_notifs(&mut cr, 3).await;
+            let reg_id = r_panel["result"]["registration_id"].as_str().expect("registration_id").to_string();
+            let panel_added_notif = match n_panels.iter().find(|m| m["method"] == "webserver/panels-changed").cloned() {
+                Some(m) => m,
+                None => next_notification(&mut cr, "webserver/panels-changed").await,
+            };
+            assert_eq!(panel_added_notif["params"]["reason"], "panel_registered");
+
+            // Duplicate registration for same key fails with `webserver.panel_conflict`.
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "webserver.register_panel",
+                    "params": {
+                        "panel_id": "inspector",
+                        "title": "Duplicate",
+                        "slot": "sidebar",
+                        "entry": "panel.html"
+                    }
+                }),
+            )
+            .await;
+            let (r_dup, _) = read_reply_collecting_notifs(&mut cr, 4).await;
+            assert_eq!(r_dup["error"]["data"]["code"], "webserver.panel_conflict", "{r_dup}");
+
+            // `webserver.list_panels` returns the registered panel with resolved `entry_url` & `ready: true`.
+            rpc_send(&mut cw, json!({ "jsonrpc": "2.0", "id": 5, "method": "webserver.list_panels", "params": {} }))
+                .await;
+            let (r_list, _) = read_reply_collecting_notifs(&mut cr, 5).await;
+            let list = r_list["result"]["data"].as_array().unwrap();
+            assert_eq!(list.len(), 1, "{r_list}");
+            assert_eq!(list[0]["panel_id"], "inspector");
+            assert_eq!(list[0]["entry_url"], "/rt-panels/panel.html");
+            assert_eq!(list[0]["scope"], "host");
+            assert_eq!(list[0]["ready"], true);
+
+            // Releasing registration via `registrations.release` removes the panel and emits `webserver/panels-changed`.
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "registrations.release",
+                    "params": { "registration_id": reg_id }
+                }),
+            )
+            .await;
+            let (r_rel, n_rel) = read_reply_collecting_notifs(&mut cr, 6).await;
+            assert!(r_rel["error"].is_null(), "{r_rel}");
+            let panel_removed_notif = match n_rel.iter().find(|m| m["method"] == "webserver/panels-changed").cloned() {
+                Some(m) => m,
+                None => next_notification(&mut cr, "webserver/panels-changed").await,
+            };
+            assert_eq!(panel_removed_notif["params"]["reason"], "panel_removed");
+
+            rpc_send(&mut cw, json!({ "jsonrpc": "2.0", "id": 7, "method": "webserver.list_panels", "params": {} }))
+                .await;
+            let (r_empty, _) = read_reply_collecting_notifs(&mut cr, 7).await;
+            assert_eq!(r_empty["result"]["data"].as_array().unwrap().len(), 0);
+
+            // Re-register and drop connection: disconnecting owner releases the panel cleanly on host.
+            rpc_send(
+                &mut cw,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "webserver.register_panel",
+                    "params": {
+                        "panel_id": "ephemeral",
+                        "title": "Ephemeral",
+                        "slot": "main",
+                        "entry": "panel.html"
+                    }
+                }),
+            )
+            .await;
+            let (r_ephem, _) = read_reply_collecting_notifs(&mut cr, 8).await;
+            assert!(r_ephem["error"].is_null(), "{r_ephem}");
+            assert_eq!(rpc.manager.web().list_panels(None, true).len(), 1);
+
+            drop(cw);
+            drop(cr);
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+            assert_eq!(rpc.manager.web().list_panels(None, true).len(), 0);
+
+            tokio::time::timeout(Duration::from_secs(3), rpc.manager.shutdown_all()).await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn cordis_requires_services_remote_admin_and_notifications_and_initialize_provenance() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path();
+
+            // Shell web-ui mount at `/` with `web-build.json` (checked by `initialize.server`).
+            let shell_dir = work.join(".mare/plugins/web-ui");
+            let shell_dist = shell_dir.join("dist");
+            std::fs::create_dir_all(&shell_dist).unwrap();
+            let shell_idx = b"<html>shell-ui</html>";
+            std::fs::write(shell_dist.join("index.html"), shell_idx).unwrap();
+            std::fs::write(shell_dir.join("web-build.json"), build_manifest_for_dir("web-ui", &shell_dist, None, None))
+                .unwrap();
+            std::fs::write(
+                shell_dir.join("mare-plugin.toml"),
+                "name = \"web-ui\"\n[web]\ndir = \"dist\"\nprefix = \"/\"\nbuild_manifest = \"web-build.json\"\n",
+            )
+            .unwrap();
+            std::fs::write(shell_dir.join("init.lua"), "return { name = 'web-ui' }\n").unwrap();
+
+            // Consumer plugin declaring panel gated on custom Cordis service `telemetry` + `requires_remote_admin = true`.
+            let panel_dir = work.join(".mare/plugins/telemetry-panel");
+            let panel_dist = panel_dir.join("dist/panels");
+            std::fs::create_dir_all(&panel_dist).unwrap();
+            std::fs::write(panel_dir.join("dist/index.html"), "<html>idx</html>").unwrap();
+            std::fs::write(panel_dist.join("live.html"), "<html>live</html>").unwrap();
+            std::fs::write(
+                panel_dir.join("web-build.json"),
+                build_manifest_for_dir("telemetry-panel", &panel_dir.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                panel_dir.join("mare-plugin.toml"),
+                r#"
+name = "telemetry-panel"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "telemetry"
+title = "Telemetry"
+slot = "sidebar"
+entry = "panels/live.html"
+scope = "session"
+requires_services = [{ service = "telemetry", methods = ["read"] }]
+requires_remote_admin = true
+order = 1
+"#,
+            )
+            .unwrap();
+            std::fs::write(panel_dir.join("init.lua"), "return { name = 'telemetry-panel' }\n").unwrap();
+
+            // Provider plugin capable of dynamically providing and withdrawing the `telemetry` Cordis service.
+            let prov_dir = work.join(".mare/plugins/telemetry-prov");
+            std::fs::create_dir_all(&prov_dir).unwrap();
+            std::fs::write(
+                prov_dir.join("init.lua"),
+                r#"
+return {
+    name = "telemetry-prov",
+    provide = { "telemetry" },
+    contracts = {
+        telemetry = {
+            methods = {
+                read = {
+                    doc = "read telemetry",
+                    expose = "both",
+                    params = { type = "object", properties = {}, additionalProperties = false },
+                    order = {},
+                    result = { type = "boolean" },
+                },
+            },
+        },
+    },
+    events = {
+        ["test/telemetry-provide"] = { doc = "provide telemetry", mode = "emit", expose = "process" },
+        ["test/telemetry-withdraw"] = { doc = "withdraw telemetry", mode = "emit", expose = "process" },
+    },
+    apply = function(ctx)
+        local cordis = require("cordis")
+        local lib = require("mare_lib")
+        local fiber
+        ctx:on("test/telemetry-provide", function()
+            if not fiber then
+                fiber = ctx:plugin({
+                    name = "telemetry-child",
+                    apply = function(sub_ctx)
+                        lib.service(sub_ctx, "telemetry", {
+                            read = function() return true end,
+                        })
+                    end,
+                })
+                cordis.await(fiber)
+            end
+        end)
+        ctx:on("test/telemetry-withdraw", function()
+            if fiber then
+                local done = fiber:dispose()
+                if done then
+                    done:await()
+                end
+                fiber = nil
+            end
+        end)
+    end,
+}
+"#,
+            )
+            .unwrap();
+
+            let cfg = json!({
+                "model": "faux/echo",
+                "plugins": {
+                    "permissions": { "enabled": false }
+                }
+            });
+            let opts = HostOptions {
+                cwd: work.to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: cfg,
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager = mare_host::HostManager::new();
+            let rt = manager.create_session(opts.clone()).await.unwrap();
+            let sid1 = rt.session_id.clone();
+            assert!(rt.host.kernel.problems().is_empty(), "problems: {:?}", rt.host.kernel.problems());
+            let rpc = RpcRuntime::new(manager.clone(), opts.clone(), rt.host.clone(), Some(sid1.clone()), false);
+
+            // Local owner (`remote_admin = true`) + remote non-admin owner (`remote_admin = false`).
+            let (c1, s1) = tokio::io::duplex(131072);
+            let (sr1, sw1) = tokio::io::split(s1);
+            let (cr1, mut cw1) = tokio::io::split(c1);
+            let mut cr1 = BufReader::new(cr1);
+            let t1 = tokio::task::spawn_local(serve_manager(rpc.clone(), sr1, sw1, true, None, std::future::pending()));
+
+            rpc_send(
+                &mut cw1,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocol_version": mare_protocol::PROTOCOL_VERSION, "capabilities": {} } }),
+            )
+            .await;
+            let (init_r, _) = read_reply_collecting_notifs(&mut cr1, 1).await;
+            assert!(rt.host.kernel.service_has_capability("webserver", "panel"));
+            assert!(
+                rt.host
+                    .kernel
+                    .check_service_requirement_for_rpc("webserver", &["list_panels".into()], &["panel".into()], false)
+                    .is_ok()
+            );
+            let shell_digest = manager.web().server_asset_info().unwrap().dist_digest.unwrap();
+            assert_eq!(init_r["result"]["server"]["dist_digest"], shell_digest, "{init_r}");
+            assert_eq!(init_r["result"]["server"]["local"], true, "{init_r}");
+
+            // Initially `telemetry` Cordis service is absent -> ready: false.
+            rpc_send(&mut cw1, json!({ "jsonrpc": "2.0", "id": 2, "method": "webserver.list_panels", "params": {} })).await;
+            let (r2, _) = read_reply_collecting_notifs(&mut cr1, 2).await;
+            let p2 = &r2["result"]["data"][0];
+            assert_eq!(p2["ready"], false, "{p2}");
+            assert!(
+                p2["unavailable_reason"].as_str().unwrap_or_default().contains("missing required service 'telemetry'"),
+                "{p2}"
+            );
+
+            // Unknown session_id returns `unknown_session`.
+            rpc_send(
+                &mut cw1,
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "webserver.list_panels", "params": { "session_id": "nonexistent-sid" } }),
+            )
+            .await;
+            let (r3, _) = read_reply_collecting_notifs(&mut cr1, 3).await;
+            assert_eq!(r3["error"]["data"]["code"], "unknown_session", "{r3}");
+
+            // Dynamically register live Cordis service `telemetry` on session kernel -> fires `webserver/panels-changed`.
+            let _ = rt.host.kernel.emit("test/telemetry-provide", mlua::MultiValue::new()).await;
+            assert!(
+                rt.host.kernel.service("telemetry").is_some(),
+                "telemetry service must be live after emit; problems: {:?}",
+                rt.host.kernel.problems()
+            );
+
+            let svc_notif = next_notification(&mut cr1, "webserver/panels-changed").await;
+            assert_eq!(svc_notif["params"]["reason"], "services_changed");
+            assert_eq!(svc_notif["params"]["session_id"], sid1);
+
+            rpc_send(
+                &mut cw1,
+                json!({ "jsonrpc": "2.0", "id": 4, "method": "webserver.list_panels", "params": { "session_id": sid1 } }),
+            )
+            .await;
+            let (r4, _) = read_reply_collecting_notifs(&mut cr1, 4).await;
+            assert_eq!(r4["result"]["data"][0]["ready"], true, "{r4}");
+
+            // Connect non-remote-admin owner (`remote_admin = false`) -> `ready: false`.
+            let (c2, s2) = tokio::io::duplex(131072);
+            let (sr2, sw2) = tokio::io::split(s2);
+            let (cr2, mut cw2) = tokio::io::split(c2);
+            let mut cr2 = BufReader::new(cr2);
+            let t2 = tokio::task::spawn_local(super::serve::serve_inner(
+                rpc.clone(),
+                sr2,
+                sw2,
+                super::Principal::Owner { remote_admin: false },
+                true,
+                None,
+                std::future::pending(),
+            ));
+            rpc_send(
+                &mut cw2,
+                json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": { "protocol_version": mare_protocol::PROTOCOL_VERSION, "capabilities": {} } }),
+            )
+            .await;
+            let _ = read_reply_collecting_notifs(&mut cr2, 10).await;
+            rpc_send(&mut cw2, json!({ "jsonrpc": "2.0", "id": 11, "method": "webserver.list_panels", "params": {} })).await;
+            let (r11, _) = read_reply_collecting_notifs(&mut cr2, 11).await;
+            assert_eq!(r11["result"]["data"][0]["ready"], false, "{r11}");
+            assert!(
+                r11["result"]["data"][0]["unavailable_reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("remote_admin"),
+                "{r11}"
+            );
+
+            // Create and switch active anchor to Session 2 (lacks `telemetry` service) -> emits `webserver/panels-changed` with `session_switched`.
+            let rt2 = manager.create_session(opts.clone()).await.unwrap();
+            let sid2 = rt2.session_id.clone();
+            *rpc.anchor_session_id.borrow_mut() = Some(sid2.clone());
+            rpc.wake_events();
+            let switch_notif = next_notification(&mut cr1, "webserver/panels-changed").await;
+            assert_eq!(switch_notif["params"]["reason"], "session_switched");
+            assert_eq!(switch_notif["params"]["session_id"], sid2);
+
+            // Switch back to Session 1 and withdraw `telemetry` service -> emits `services_changed` and reverts `ready: false`.
+            *rpc.anchor_session_id.borrow_mut() = Some(sid1.clone());
+            rpc.wake_events();
+            let switch_back = next_notification(&mut cr1, "webserver/panels-changed").await;
+            assert_eq!(switch_back["params"]["session_id"], sid1);
+
+            let _ = rt.host.kernel.emit("test/telemetry-withdraw", mlua::MultiValue::new()).await;
+            let withdraw_notif = next_notification(&mut cr1, "webserver/panels-changed").await;
+            assert_eq!(withdraw_notif["params"]["reason"], "services_changed");
+            let rev_after_withdraw = withdraw_notif["params"]["revision"].as_u64().unwrap();
+
+            // Subsequent runtime panel registration after readiness/session-switch transitions must
+            // advance `revision` strictly monotonically (`> rev_after_withdraw`, never duplicate/regress).
+            rpc_send(
+                &mut cw1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "webserver.register_assets",
+                    "params": { "dir": panel_dir.join("dist"), "prefix": "/mono-rt" }
+                }),
+            )
+            .await;
+            let _ = read_reply_collecting_notifs(&mut cr1, 12).await;
+            rpc_send(
+                &mut cw1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "webserver.register_panel",
+                    "params": {
+                        "panel_id": "mono_panel",
+                        "title": "Mono",
+                        "slot": "sidebar",
+                        "entry": "panels/live.html"
+                    }
+                }),
+            )
+            .await;
+            let (r13, n13) = read_reply_collecting_notifs(&mut cr1, 13).await;
+            assert!(r13["error"].is_null(), "{r13}");
+            let mono_notif = match n13.iter().find(|m| m["method"] == "webserver/panels-changed").cloned() {
+                Some(m) => m,
+                None => next_notification(&mut cr1, "webserver/panels-changed").await,
+            };
+            let rev_after_register = mono_notif["params"]["revision"].as_u64().unwrap();
+            assert!(
+                rev_after_register > rev_after_withdraw,
+                "panel change revision must remain strictly monotonic across readiness and registry mutations: {rev_after_register} vs {rev_after_withdraw}"
+            );
+
+            // Touch asset manifest and re-sync declarative assets -> emits `webserver/assets-changed`.
+            std::fs::write(panel_dist.join("live.html"), "<html>live-v2</html>").unwrap();
+            std::fs::write(
+                panel_dir.join("web-build.json"),
+                build_manifest_for_dir("telemetry-panel", &panel_dir.join("dist"), None, None),
+            )
+            .unwrap();
+            rt.host.sync_web_assets();
+            let asset_reload = next_notification(&mut cr1, "webserver/assets-changed").await;
+            assert_eq!(asset_reload["params"]["reason"], "reload");
+
+            drop(cw1);
+            drop(cw2);
+            let _ = tokio::time::timeout(Duration::from_secs(3), t1).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), t2).await;
+            tokio::time::timeout(Duration::from_secs(3), manager.shutdown_all()).await.unwrap();
+            drop(guard);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn panel_classification_flip_mid_read_is_rejected_and_retried_safely() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let work = tempfile::tempdir().unwrap();
+            let dist = work.path().join("race-dist");
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(dist.join("p.html"), "<html>panel</html>").unwrap();
+
+            let cfg = json!({
+                "model": "faux/echo",
+                "plugins": { "permissions": { "enabled": false } },
+                "webserver": {
+                    "enabled": true,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                    "token": "toctou-race-token-0123456789abcdef"
+                }
+            });
+            let opts = HostOptions {
+                cwd: work.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: cfg,
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: true,
+            };
+            let manager = mare_host::HostManager::new();
+            let rt = manager.create_session(opts.clone()).await.unwrap();
+            let sid = rt.session_id.clone();
+            let rpc = RpcRuntime::new(manager.clone(), opts, rt.host.clone(), Some(sid.clone()), false);
+            let cfg = rt.host.config();
+            let mut srv = start_host_webserver(&rpc, &cfg, None).await.unwrap();
+            let addr = srv.addr;
+            let token = "toctou-race-token-0123456789abcdef";
+
+            manager
+                .web()
+                .register_assets(mare_host::web_registry::RegisterAssetsArgs {
+                    prefix: "/plugins/race",
+                    dir: &dist,
+                    root_guard: None,
+                    index: None,
+                    fallback: None,
+                    host_id: rt.host.instance_id,
+                    owner_session_id: Rc::new(RefCell::new(Some(sid))),
+                    plugin: Some("race".into()),
+                    declarative: false,
+                })
+                .unwrap();
+
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            crate::web::before_next_asset_read(move || {
+                let _ = entered_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            let req = format!(
+                "GET /plugins/race/p.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            let req_clone = req.clone();
+            let race_fut = tokio::task::spawn_local(async move { raw_http(addr, &req_clone).await });
+            tokio::time::timeout(Duration::from_secs(3), entered_rx).await.unwrap().unwrap();
+
+            // Register `p.html` as a runtime panel while the non-panel file read is in flight!
+            manager
+                .web()
+                .register_panel(
+                    rt.host.instance_id,
+                    Some(&rt.host.kernel),
+                    "race",
+                    mare_shared::web_panel::PanelSpecV1 {
+                        panel_id: "race_panel".into(),
+                        title: "Race Panel".into(),
+                        icon: None,
+                        slot: "sidebar".into(),
+                        entry: "p.html".into(),
+                        scope: mare_shared::web_panel::PanelScope::Session,
+                        requires_services: vec![],
+                        requires_remote_admin: false,
+                        order: 1,
+                    },
+                )
+                .unwrap();
+
+            release_tx.send(()).unwrap();
+            let raced_resp = tokio::time::timeout(Duration::from_secs(3), race_fut).await.unwrap().unwrap();
+            assert!(
+                raced_resp.starts_with("HTTP/1.1 404"),
+                "classification flip mid-read must abort stale response with 404, got: {raced_resp}"
+            );
+
+            // Subsequent request sees the updated `is_panel_entry = true` security headers.
+            let fresh_resp = raw_http(addr, &req).await;
+            assert!(fresh_resp.starts_with("HTTP/1.1 200"), "{fresh_resp}");
+            let lower = fresh_resp.to_ascii_lowercase();
+            assert!(
+                lower.contains("content-security-policy: sandbox allow-scripts; frame-ancestors 'self'"),
+                "expected sandbox CSP header on panel entry: {fresh_resp}"
+            );
+            assert!(
+                lower.contains("x-frame-options: sameorigin"),
+                "expected X-Frame-Options: SAMEORIGIN header on panel entry: {fresh_resp}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(3), srv.shutdown()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), manager.shutdown_all()).await.unwrap();
             drop(guard);
         })
         .await;

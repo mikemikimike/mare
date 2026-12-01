@@ -161,6 +161,11 @@ return function(prims)
 			)
 		end
 	end, { global = true })
+	root:on("internal/service", function(_, name)
+		if type(name) == "string" and prims.contracts and prims.contracts.service_changed then
+			prims.contracts.service_changed(name)
+		end
+	end, { global = true })
 	-- mare.Service: built once over prims and reachable to
 	-- plugins as `mare.Service` (`cordis.class("X", mare.Service)`)
 	local service_class, bind_service_root = require("mare_kernel.service")(prims)
@@ -518,6 +523,17 @@ return function(prims)
 
 	function booted.service(name)
 		return root.reflect:get(name, false)
+	end
+
+	function booted.caller_id(caller)
+		if type(caller) == "number" then
+			return caller
+		end
+		if type(caller) == "table" and caller.fiber ~= nil then
+			local rpc_svc = root.reflect:get("rpc", false)
+			return calls.resolve_caller(caller.fiber, rpc_svc and rpc_svc.ids)
+		end
+		return nil
 	end
 
 	-- The built-in rows settle first, then the rest, as on the old path where user and project
