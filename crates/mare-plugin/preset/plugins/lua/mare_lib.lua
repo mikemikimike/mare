@@ -2912,4 +2912,19 @@ function M.check_request_body_limit(req, endpoint, wire, fallback_cfg)
 	}
 end
 
+--- Resolve `(used_tokens, is_estimated)` for user-visible context gauges from
+--- `compact:measure({ basis = true })` as the single source of truth, falling back to
+--- `usage:context_tokens()` only when `compact` is unavailable.
+function M.context_display_usage(ctx, usage_service, compact_service)
+	local compact_svc = compact_service or (ctx and ctx:get("compact"))
+	if compact_svc and compact_svc.measure then
+		local ok_b, basis = pcall(compact_svc.measure, compact_svc, { basis = true })
+		if ok_b and type(basis) == "table" and type(basis.tokens) == "number" then
+			return basis.tokens, basis.estimated ~= false, compact_svc
+		end
+	end
+	local used = usage_service and usage_service:context_tokens() or 0
+	return used, false, compact_svc
+end
+
 return M
