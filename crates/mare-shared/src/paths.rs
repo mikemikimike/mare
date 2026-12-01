@@ -66,6 +66,40 @@ pub fn lock_file() -> PathBuf {
     config_dir().join("mare-lock.json")
 }
 
+/// Pre-check path metadata and open `path` read-only with non-blocking flags where supported,
+/// then verify via `fstat` that the opened handle is a regular file.
+///
+/// Pre-checking `symlink_metadata` / `metadata` rejects obvious non-regular files (FIFOs, sockets,
+/// device nodes, directories) before `open(2)` is attempted, while the post-open `f.metadata()`
+/// check closes path-swap races. Note that `O_NONBLOCK` prevents `open(2)` from blocking on FIFOs
+/// on Unix, but POSIX/OS kernels do not make subsequent regular-file reads non-blocking, and
+/// non-Unix `File::open` has no `O_NONBLOCK` flag; callers that must never stall a UI thread
+/// should run opens and reads on a background worker.
+pub fn open_regular_nonblocking(path: &Path, shown: &str) -> std::io::Result<std::fs::File> {
+    let not_regular =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("cannot read {shown}: not a regular file"));
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(not_regular());
+        }
+    } else if !link_meta.is_file() {
+        return Err(not_regular());
+    }
+    #[cfg(unix)]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(path)?
+    };
+    #[cfg(not(unix))]
+    let f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(not_regular());
+    }
+    Ok(f)
+}
+
 /// Append the sibling lock-file suffix to a path without interpreting its extension.
 pub fn sibling_lock_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
@@ -787,5 +821,46 @@ mod tests {
         assert_eq!(err.to_string(), "stale");
         assert_eq!(std::fs::read(&p).unwrap(), b"old");
         assert!(temps(d.path()).is_empty());
+    }
+
+    #[test]
+    fn open_regular_nonblocking_accepts_regular_files_and_rejects_non_regular() {
+        let d = tempfile::tempdir().unwrap();
+        let regular = d.path().join("ok.png");
+        std::fs::write(&regular, b"png").unwrap();
+        assert!(open_regular_nonblocking(&regular, "ok.png").is_ok());
+
+        let dir = d.path().join("sub");
+        std::fs::create_dir(&dir).unwrap();
+        let err = open_regular_nonblocking(&dir, "sub").unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let link_ok = d.path().join("link-ok.png");
+            std::os::unix::fs::symlink(&regular, &link_ok).unwrap();
+            assert!(open_regular_nonblocking(&link_ok, "link-ok.png").is_ok());
+
+            let fifo = d.path().join("fifo.png");
+            let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let link_fifo = d.path().join("link-fifo.png");
+            std::os::unix::fs::symlink(&fifo, &link_fifo).unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let err_fifo = open_regular_nonblocking(&fifo, "fifo.png").unwrap_err();
+                assert!(err_fifo.to_string().contains("not a regular file"), "{err_fifo}");
+                let err_link_fifo = open_regular_nonblocking(&link_fifo, "link-fifo.png").unwrap_err();
+                assert!(err_link_fifo.to_string().contains("not a regular file"), "{err_link_fifo}");
+                let err_dev = open_regular_nonblocking(Path::new("/dev/null"), "/dev/null").unwrap_err();
+                assert!(err_dev.to_string().contains("not a regular file"), "{err_dev}");
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(Duration::from_secs(2)).expect("open_regular_nonblocking blocked on FIFO/device");
+        }
     }
 }

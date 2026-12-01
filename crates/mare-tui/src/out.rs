@@ -682,17 +682,10 @@ fn detect_notification_protocol() -> &'static str {
 #[cfg(test)]
 use mare_shared::ansi::{SCREEN_DCS_CHUNK, screen_passthrough};
 
-/// Wrap an escape sequence so tmux / screen forward it to the outer terminal (used by desktop
-/// notifications; OSC 52 uses `mare_shared::ansi::passthrough` with session-marker detection).
+/// Wrap an escape sequence so an active tmux / screen session forwards it to the outer terminal,
+/// matching [`mare_shared::ansi::passthrough`] session-marker detection (`TMUX`/`TMUX_PANE` > `STY`).
 pub fn passthrough(seq: &str) -> String {
-    if std::env::var_os("TMUX").is_some() {
-        // tmux: DCS tmux; <seq with every ESC doubled> ST (needs `allow-passthrough on`)
-        mare_shared::ansi::tmux_passthrough(seq)
-    } else if std::env::var("TERM").is_ok_and(|t| t.starts_with("screen")) {
-        mare_shared::ansi::screen_passthrough(seq)
-    } else {
-        seq.to_string()
-    }
+    mare_shared::ansi::passthrough(seq)
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -1039,6 +1032,71 @@ mod tests {
             "isolated child failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notification_passthrough_treats_empty_tmux_as_unset_and_wraps_tmux_pane() {
+        const CHILD: &str = "MARE_TEST_OUT_NOTIFY_MUX";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let seq = "\x1b]9;hi\x07";
+            let wrapped = super::passthrough(seq);
+            match mode.as_str() {
+                "empty" => assert_eq!(wrapped, seq),
+                "pane" => assert_eq!(wrapped, "\x1bPtmux;\x1b\x1b]9;hi\x07\x1b\\"),
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+        let empty = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "out::tests::notification_passthrough_treats_empty_tmux_as_unset_and_wraps_tmux_pane",
+                "--nocapture",
+            ])
+            .env(CHILD, "empty")
+            .env("TMUX", "")
+            .env("TERM", "xterm-256color")
+            .env_remove("TMUX_PANE")
+            .env_remove("STY")
+            .output()
+            .unwrap();
+        assert!(empty.status.success(), "empty TMUX failed: {}", String::from_utf8_lossy(&empty.stderr));
+
+        let pane = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "out::tests::notification_passthrough_treats_empty_tmux_as_unset_and_wraps_tmux_pane",
+                "--nocapture",
+            ])
+            .env(CHILD, "pane")
+            .env("TMUX", "")
+            .env("TMUX_PANE", "%0")
+            .env("TERM", "xterm-256color")
+            .env_remove("STY")
+            .output()
+            .unwrap();
+        assert!(pane.status.success(), "TMUX_PANE failed: {}", String::from_utf8_lossy(&pane.stderr));
+
+        let zellij_screen_term = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "out::tests::notification_passthrough_treats_empty_tmux_as_unset_and_wraps_tmux_pane",
+                "--nocapture",
+            ])
+            .env(CHILD, "empty")
+            .env("ZELLIJ", "0")
+            .env("TERM", "screen-256color")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("STY")
+            .output()
+            .unwrap();
+        assert!(
+            zellij_screen_term.status.success(),
+            "ZELLIJ + TERM=screen-256color failed: {}",
+            String::from_utf8_lossy(&zellij_screen_term.stderr)
         );
     }
 }
