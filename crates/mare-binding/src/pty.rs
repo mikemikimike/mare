@@ -147,6 +147,8 @@ pub struct Pty {
     /// the terminal's whole tree ends with this object, the host or mare: closing
     /// the terminal only hangs up its foreground group (`None` when owned by `job::start_pty`)
     _tree: Option<super::trees::Tree>,
+    /// bound process-tree identity retained even when `_tree` is owned elsewhere (`job::start_pty`)
+    tree_id: Option<super::trees::TreeIdentity>,
     lease: lease::Lease,
     filter: Mutex<mare_shared::ansi::StreamFilter>,
     view: Mutex<view::View>,
@@ -235,16 +237,15 @@ impl Pty {
             Inner::Native(native) => {
                 // the pty child leads its own session/group: kill the session leader first so it
                 // cannot fork another job-control child between session enumeration and death,
-                // then signal the whole session/group.
+                // then signal the whole session/group with verified process identity.
                 let mut t = native.term().lock().unwrap();
-                let pid = t.pid();
                 let res = t.kill().map_err(rt_err);
-                platform::signal_tree(Some(pid), platform::Signal::Kill);
+                super::trees::signal_tree_identity(self.tree_id.as_ref(), platform::Signal::Kill);
                 res
             }
-            Inner::Bridged { child, pid, .. } => {
+            Inner::Bridged { child, .. } => {
                 // the runner and the confined command share one tree (job / process group)
-                platform::signal_tree(*pid, platform::Signal::Kill);
+                super::trees::signal_tree_identity(self.tree_id.as_ref(), platform::Signal::Kill);
                 let _ = child.lock().unwrap().start_kill();
                 Ok(())
             }
@@ -402,11 +403,14 @@ impl Pty {
         let (inner, tree) = match sandbox {
             None => {
                 let inner = spawn_native(s, &s.cmd, &s.args, &[], None, tx, None)?;
-                let pid = match &inner {
-                    Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
-                    Inner::Bridged { pid, .. } => *pid,
+                let tree = match &inner {
+                    Inner::Native(native) => {
+                        let id = native.term().lock().unwrap().tree_identity();
+                        super::trees::Tree::from_identity(Some(id), owner)
+                    }
+                    Inner::Bridged { pid, .. } => super::trees::Tree::new(*pid, owner),
                 };
-                (inner, super::trees::Tree::new(pid, owner))
+                (inner, tree)
             }
             Some(p) => match p.backend {
                 Backend::WinAcl | Backend::WinUser => spawn_bridged(s, p, tx, owner)?,
@@ -422,25 +426,26 @@ impl Pty {
                     }
                     let restrict = pre_exec_restrict(&w)?;
                     let inner = spawn_native(s, &w.prog, &w.args, &w.env, restrict, tx, Some(p))?;
-                    let pid = match &inner {
-                        Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
-                        Inner::Bridged { pid, .. } => *pid,
+                    let tree = match &inner {
+                        Inner::Native(native) => {
+                            let id = native.term().lock().unwrap().tree_identity();
+                            super::trees::Tree::from_identity(Some(id), owner)
+                        }
+                        Inner::Bridged { pid, .. } => super::trees::Tree::new(*pid, owner),
                     };
-                    (inner, super::trees::Tree::new(pid, owner))
+                    (inner, tree)
                 }
             },
         };
-        let pid = match &inner {
-            Inner::Native(native) => Some(native.term().lock().unwrap().pid()),
-            Inner::Bridged { pid, .. } => *pid,
-        };
-        lease.publish(pid);
+        let tree_id = tree.identity().cloned();
+        lease.publish(tree_id.clone());
         Ok((
             Self {
                 inner,
                 rx: AsyncMutex::new(rx),
                 _sandbox: None,
                 _tree: None,
+                tree_id,
                 lease,
                 filter: Mutex::new(mare_shared::ansi::StreamFilter::new(false)),
                 view: Mutex::new(view),
@@ -497,7 +502,6 @@ impl UserData for Pty {
                 return Err(rt_err("PTY_STOP_LIMIT: grace_ms exceeds 30000"));
             }
             let grace = grace_ms.map(std::time::Duration::from_millis).unwrap_or(crate::proc::STOP_GRACE);
-            let pid = this.pid();
             let exited = |this: &Self| matches!(this.try_wait(), Ok(Some(_)));
             async fn until(d: std::time::Duration, mut f: impl FnMut() -> bool) -> bool {
                 let end = tokio::time::Instant::now() + d;
@@ -516,10 +520,10 @@ impl UserData for Pty {
             let _ = this.write(b"\x03");
             let mut done = until(std::time::Duration::from_millis(500).min(grace), || exited(&this)).await;
             if !done {
-                platform::signal_tree(pid, platform::Signal::Term);
+                super::trees::signal_tree_identity(this.tree_id.as_ref(), platform::Signal::Term);
                 done = until(grace, || exited(&this)).await;
             }
-            let tree_alive = || pid.is_some_and(crate::trees::tree_has_live_member);
+            let tree_alive = || super::trees::tree_has_live_member_identity(this.tree_id.as_ref());
             if !done || tree_alive() {
                 let _ = this.kill();
             }
@@ -533,7 +537,7 @@ impl UserData for Pty {
                 }
                 // Re-signal surviving session members in case a shell forked a new job-control
                 // process group concurrently with the first SIGKILL.
-                platform::signal_tree(pid, platform::Signal::Kill);
+                super::trees::signal_tree_identity(this.tree_id.as_ref(), platform::Signal::Kill);
                 false
             })
             .await;
@@ -629,15 +633,22 @@ where
 
 /// Never return a failed PTY initialization while its child is still running.
 fn stop_failed_terminal(term: &mut Terminal) {
-    let pid = Some(term.pid());
-    platform::signal_tree(pid, platform::Signal::Kill);
+    let tree_id = term.tree_identity();
+    super::trees::signal_tree_identity(Some(&tree_id), platform::Signal::Kill);
     let _ = term.kill();
+    let deadline = std::time::Instant::now() + super::proc::REAP_TIMEOUT;
     loop {
-        if matches!(term.try_wait(), Ok(Some(_))) && !super::ossandbox::failed_spawn_tree_alive(pid) {
+        if matches!(term.try_wait(), Ok(Some(_))) && !super::ossandbox::failed_spawn_tree_alive_identity(Some(&tree_id))
+        {
             break;
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        super::trees::signal_tree_identity(Some(&tree_id), platform::Signal::Kill);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    super::trees::unregister_failed_spawn(&tree_id);
 }
 
 /// A PTY mare opens and starts `prog args…` on ([`Terminal`]); output goes to `tx`.
@@ -900,11 +911,16 @@ mod windows_tests {
         };
         let (tx, rx, closed) = output::channel();
         let inner = spawn_native(&s, &s.cmd, &s.args, &[], None, tx, None).expect("spawn");
+        let tree_id = match &inner {
+            Inner::Native(native) => Some(native.term().lock().unwrap().tree_identity()),
+            Inner::Bridged { .. } => None,
+        };
         let pty = Pty {
             inner,
             rx: AsyncMutex::new(rx),
             _sandbox: None,
             _tree: Some(crate::trees::Tree::new(None, None)),
+            tree_id,
             lease: lease::Lease::prepare(&lua).unwrap(),
             filter: Mutex::new(mare_shared::ansi::StreamFilter::new(false)),
             view: Mutex::new(view::View::new(24, 80).unwrap()),
@@ -956,7 +972,14 @@ mod linux_failure_tests {
         let (tx, _, _) = output::channel();
         FAIL_PTY_WORKER.with(|flag| flag.set(true));
         let restrict = pre_exec_restrict(&wrapped).unwrap();
+        crate::trees::clear_recorded_pids_for_test();
         assert!(spawn_native(&s, &wrapped.prog, &wrapped.args, &wrapped.env, restrict, tx, Some(&prepared)).is_err());
+        let pids = crate::trees::take_recorded_pids_for_test();
+        assert!(!pids.is_empty(), "expected PTY child PID to be recorded before worker failure");
+        let live = crate::trees::live_snapshot();
+        for pid in &pids {
+            assert!(!live.contains(pid), "failed PTY spawn must unregister pid {pid} from LIVE");
+        }
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(!dir.path().join("continued").exists(), "child continued after an error return");
         for _ in 0..100 {
@@ -966,6 +989,39 @@ mod linux_failure_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!dir.path().join(".mare").exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_failure_tests {
+    use super::*;
+
+    #[test]
+    fn failed_pty_worker_init_unregisters_from_live_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Spec {
+            cmd: "sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: vec![],
+            clear_env: false,
+            env_policy: Default::default(),
+            cols: 80,
+            rows: 24,
+            buffer_bytes: 4 * 1024 * 1024,
+            scrollback_lines: 10000,
+            emulate: false,
+        };
+        let (tx, _, _) = output::channel();
+        FAIL_PTY_WORKER.with(|flag| flag.set(true));
+        crate::trees::clear_recorded_pids_for_test();
+        assert!(spawn_native(&s, &s.cmd, &s.args, &s.env, None, tx, None).is_err());
+        let pids = crate::trees::take_recorded_pids_for_test();
+        assert!(!pids.is_empty(), "expected PTY child PID to be recorded before worker failure");
+        let live = crate::trees::live_snapshot();
+        for pid in &pids {
+            assert!(!live.contains(pid), "failed PTY worker initialization must clean up LIVE entry for pid {pid}");
+        }
     }
 }
 
