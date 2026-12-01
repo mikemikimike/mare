@@ -38,12 +38,14 @@ impl Block {
             self.expanded = Some(e);
         }
         if let Some(m) = p.markdown {
-            let mut sm = StreamingMarkdown::new();
+            let mut sm = StreamingMarkdown::with_doc_id(mare_tui::markdown::doc_id_for_block(self.id, 0));
             sm.set_text(&m);
             self.md = Some(sm);
         }
         if let Some(a) = p.append {
-            self.md.get_or_insert_with(StreamingMarkdown::new).push(&a);
+            self.md
+                .get_or_insert_with(|| StreamingMarkdown::with_doc_id(mare_tui::markdown::doc_id_for_block(self.id, 0)))
+                .push(&a);
         }
     }
 
@@ -103,10 +105,10 @@ impl Block {
         // /show-reasoning: finished reasoning shows its expanded form instead of "Thought for N s"
         let expanded = self.effective_expanded(expanded, show_reasoning);
         if expanded && let Some(e) = &self.expanded {
-            return mare_tui::render::render_node_with_expand_key(e, width, theme, frame, expand_key);
+            return mare_tui::render::render_node_for_block(e, width, theme, frame, expand_key, self.id);
         }
         if let Some(n) = &self.node {
-            return mare_tui::render::render_node_with_expand_key(n, width, theme, frame, expand_key);
+            return mare_tui::render::render_node_for_block(n, width, theme, frame, expand_key, self.id);
         }
         let Some(md) = self.md.as_mut() else { return vec![] };
         match self.kind.as_str() {
@@ -237,5 +239,146 @@ mod tests {
         };
         assert!(!blk.has_images(false, false));
         assert!(blk.has_images(false, true), "show_reasoning must align has_images(false) with expanded render");
+    }
+
+    #[test]
+    fn block_apply_lifecycle_keeps_osc8_link_id_across_append_markdown_and_presented_node() {
+        let mut theme = Theme::default();
+        theme.md.osc8 = true;
+
+        let new_block = |id: u64| Block {
+            id,
+            kind: "assistant".into(),
+            node: None,
+            has_anim: false,
+            title: None,
+            md: None,
+            expanded: None,
+            expanded_has_anim: false,
+            finished: false,
+            started: Instant::now(),
+            ended: None,
+            partial: 0,
+            sc: Default::default(),
+        };
+        let osc8_id = |lines: &[Line]| -> String {
+            for line in lines {
+                let ansi = mare_shared::style::line_to_ansi(line, 80, mare_shared::style::ColorMode::TrueColor);
+                for part in ansi.split("\x1b]8;").skip(1) {
+                    if let Some((params, rest)) = part.split_once(';')
+                        && let Some(end) = rest.find("\x1b\\").or_else(|| rest.find('\x07'))
+                        && &rest[..end] == "https://example.com/doc"
+                    {
+                        return params.strip_prefix("id=").expect("OSC 8 id= parameter").to_string();
+                    }
+                }
+            }
+            panic!("missing OSC 8 sequence for https://example.com/doc in {lines:?}");
+        };
+
+        let mut blk = new_block(777);
+        blk.apply(BlockPatch {
+            node: None,
+            title: None,
+            markdown: None,
+            append: Some("See [doc](https://example.com/doc)".into()),
+            expanded: None,
+            kind: None,
+        });
+        let id_append = osc8_id(&blk.render(80, &theme, 0, false, false, None));
+
+        blk.apply(BlockPatch {
+            node: None,
+            title: None,
+            markdown: Some("See [doc](https://example.com/doc)\nupdated".into()),
+            append: None,
+            expanded: None,
+            kind: None,
+        });
+        let id_markdown = osc8_id(&blk.render(80, &theme, 0, false, false, None));
+
+        blk.apply(BlockPatch {
+            node: Some(Node::presented_markdown(
+                "See [doc](https://example.com/doc)\nupdated",
+                std::collections::BTreeMap::new(),
+            )),
+            title: None,
+            markdown: None,
+            append: None,
+            expanded: None,
+            kind: None,
+        });
+        let id_presented = osc8_id(&blk.render(80, &theme, 0, false, false, None));
+
+        assert_eq!(id_append, id_markdown, "append -> full markdown replace must keep OSC 8 id");
+        assert_eq!(id_markdown, id_presented, "markdown -> PresentedMarkdown transition must keep OSC 8 id");
+
+        let mut other = new_block(778);
+        other.apply(BlockPatch {
+            node: None,
+            title: None,
+            markdown: None,
+            append: Some("See [doc](https://example.com/doc)".into()),
+            expanded: None,
+            kind: None,
+        });
+        let id_other = osc8_id(&other.render(80, &theme, 0, false, false, None));
+        assert_ne!(id_append, id_other, "distinct transcript blocks must get distinct OSC 8 ids");
+    }
+
+    #[test]
+    fn block_apply_full_markdown_replace_clears_stale_prefix_cache() {
+        let mut theme = Theme::default();
+        theme.md.osc8 = true;
+        let mut blk = Block {
+            id: 779,
+            kind: "assistant".into(),
+            node: None,
+            has_anim: false,
+            title: None,
+            md: None,
+            expanded: None,
+            expanded_has_anim: false,
+            finished: false,
+            started: Instant::now(),
+            ended: None,
+            partial: 0,
+            sc: Default::default(),
+        };
+
+        // 1. Apply initial markdown without reference definition and render so prefix cache populates.
+        blk.apply(BlockPatch {
+            node: None,
+            title: None,
+            markdown: Some("See [doc][ref].\n\nMore text.\n".into()),
+            append: None,
+            expanded: None,
+            kind: None,
+        });
+        let initial = blk.render(80, &theme, 0, false, false, None);
+        assert!(initial[0].spans.iter().all(|s| s.style.link == 0), "unresolved ref must not link yet: {initial:?}");
+        assert!(blk.md.as_ref().unwrap().stable_src() > 0, "initial render should populate prefix cache");
+
+        // 2. Full `markdown` replacement sharing the `See [doc][ref].\n\n` prefix while defining
+        // `[ref]: https://example.com/doc` must reset the prefix cache and resolve `[doc][ref]`.
+        blk.apply(BlockPatch {
+            node: None,
+            title: None,
+            markdown: Some("See [doc][ref].\n\n[ref]: https://example.com/doc".into()),
+            append: None,
+            expanded: None,
+            kind: None,
+        });
+        assert_eq!(
+            blk.md.as_ref().unwrap().stable_src(),
+            0,
+            "full markdown replacement must reconstruct StreamingMarkdown instead of retaining stale prefix cache"
+        );
+        let updated = blk.render(80, &theme, 0, false, false, None);
+        let ansi = mare_shared::style::line_to_ansi(&updated[0], 80, mare_shared::style::ColorMode::TrueColor);
+        assert!(
+            ansi.contains(";https://example.com/doc\x1b\\") || ansi.contains(";https://example.com/doc\x07"),
+            "full markdown replacement must resolve reference link instead of serving stale prefix cache: {ansi:?}"
+        );
     }
 }

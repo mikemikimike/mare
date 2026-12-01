@@ -17,6 +17,10 @@ pub struct TermCaps {
     /// draws a grapheme cluster (ZWJ sequence, VS16 emoji, flag) as one unit: the width rule is
     /// [`WidthMethod::Unicode`]; otherwise it adds up code points ([`WidthMethod::Wcwidth`])
     pub graphemes: bool,
+    /// background color erase (`bce` terminfo boolean)
+    pub bce: bool,
+    /// erase characters `CSI Ps X` (`ech` terminfo string)
+    pub ech: bool,
     /// the terminal's known rendering quirk, if any
     pub quirk: Option<&'static str>,
 }
@@ -28,7 +32,27 @@ const fn caps(
     kitty: bool,
     quirk: Option<&'static str>,
 ) -> TermCaps {
-    TermCaps { name, truecolor, emoji_wide, kitty_keyboard: kitty, bracketed_paste: true, graphemes: true, quirk }
+    TermCaps {
+        name,
+        truecolor,
+        emoji_wide,
+        kitty_keyboard: kitty,
+        bracketed_paste: true,
+        graphemes: true,
+        bce: true,
+        ech: true,
+        quirk,
+    }
+}
+
+const fn without_bce(mut c: TermCaps) -> TermCaps {
+    c.bce = false;
+    c
+}
+
+const fn without_ech(mut c: TermCaps) -> TermCaps {
+    c.ech = false;
+    c
 }
 
 /// A terminal that measures code point by code point (OpenTUI `terminal.zig` sets `wcwidth`
@@ -55,27 +79,31 @@ pub fn detect(var: &dyn Fn(&str) -> Option<String>) -> Option<TermCaps> {
             let v: u32 =
                 var("TERM_PROGRAM_VERSION").and_then(|v| v.split('.').next().and_then(|m| m.parse().ok())).unwrap_or(0);
             if v >= TAHOE_TERMINAL {
-                per_code_point(caps("Terminal.app", true, true, false, None))
+                without_ech(per_code_point(caps("Terminal.app", true, true, false, None)))
             } else {
-                per_code_point(caps(
+                without_ech(per_code_point(caps(
                     "Terminal.app (before macOS Tahoe)",
                     false,
                     false,
                     false,
                     Some("no truecolor (RGB clamped to 256 colours); many emoji drawn one cell wide"),
-                ))
+                )))
             }
         }
-        "iTerm.app" => caps("iTerm2", true, true, true, None),
+        "iTerm.app" => without_ech(caps("iTerm2", true, true, true, None)),
         "ghostty" => caps("Ghostty", true, true, true, None),
         "WezTerm" => caps("WezTerm", true, true, true, None),
-        "WarpTerminal" => {
-            caps("Warp", true, true, false, Some("its block UI intercepts paste, mouse and the alternate screen"))
-        }
+        "WarpTerminal" => without_ech(without_bce(caps(
+            "Warp",
+            true,
+            true,
+            false,
+            Some("its block UI intercepts paste, mouse and the alternate screen"),
+        ))),
         "vscode" => caps("VS Code terminal", true, true, true, Some("emoji width depends on the editor font")),
         _ => {
             if var("KITTY_WINDOW_ID").is_some() || term == "xterm-kitty" {
-                caps("kitty", true, true, true, None)
+                without_bce(caps("kitty", true, true, true, None))
             } else if var("GHOSTTY_RESOURCES_DIR").is_some() {
                 caps("Ghostty", true, true, true, None)
             } else if var("WEZTERM_EXECUTABLE").is_some() || var("WEZTERM_PANE").is_some() {
@@ -103,12 +131,16 @@ pub fn detect(var: &dyn Fn(&str) -> Option<String>) -> Option<TermCaps> {
     if var("TMUX").is_some() {
         c.kitty_keyboard = false;
         c.graphemes = false;
+        c.bce = false;
+        c.ech = false;
         c.quirk = Some("tmux: own width table and escape filtering (truecolor needs terminal-features RGB)");
     } else if var("STY").is_some() {
         c.truecolor = false;
         c.emoji_wide = false;
         c.kitty_keyboard = false;
         c.graphemes = false;
+        c.bce = false;
+        c.ech = false;
         c.quirk = Some("screen: no truecolor, outdated width tables");
     }
     Some(c)
@@ -150,6 +182,47 @@ fn is_screen(var: &dyn Fn(&str) -> Option<String>) -> bool {
 /// 2 by tmux). Zero elsewhere.
 pub fn line_end_margin(var: &dyn Fn(&str) -> Option<String>) -> usize {
     usize::from(is_tmux(var) || is_screen(var))
+}
+
+/// Whether the terminal supports both Background Color Erase (`bce` / `back_color_erase`) and
+/// Erase Characters (`ech` / `erase_chars` = `CSI Ps X`) so background-filled rows avoid emitting
+/// selectable trailing space padding.
+///
+/// Defaults conservatively to `false` when the terminal or capabilities are unknown.
+pub fn supports_bce_ech(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    supports_bce_ech_with_db(var, |term| terminfo::Database::from_name(term).ok())
+}
+
+fn supports_bce_ech_with_db(
+    var: &dyn Fn(&str) -> Option<String>,
+    lookup_db: impl Fn(&str) -> Option<terminfo::Database>,
+) -> bool {
+    let var_non_empty = |k: &str| var(k).filter(|v| !v.is_empty());
+    if is_tmux(var) || is_screen(var) {
+        return false;
+    }
+    let detected = detect(var);
+    if detected.as_ref().is_some_and(|c| !(c.bce && c.ech)) {
+        return false;
+    }
+    if let Some(term) = var_non_empty("TERM") {
+        if term == "dumb" {
+            return false;
+        }
+        if let Some(db) = lookup_db(&term) {
+            return db_supports_bce_ech(&db);
+        }
+    }
+    detected.is_some_and(|c| c.bce && c.ech)
+}
+
+fn db_supports_bce_ech(db: &terminfo::Database) -> bool {
+    let bce = db.get::<terminfo::capability::BackColorErase>().is_some_and(bool::from);
+    let ech = db
+        .get::<terminfo::capability::EraseChars>()
+        .and_then(|c| c.expand().count(1).to_vec().ok())
+        .is_some_and(|seq| seq == b"\x1b[1X");
+    bce && ech
 }
 
 #[cfg(test)]
@@ -197,5 +270,93 @@ mod tests {
         assert_eq!(line_end_margin(&env(&[("TERM", "screen-256color")])), 1);
         assert_eq!(line_end_margin(&env(&[("STY", "123.pts-0")])), 1);
         assert_eq!(line_end_margin(&env(&[("TMUX", "")])), 0, "an empty variable means unset");
+    }
+
+    fn fake_terminfo_bytes(magic: u16, bce: bool, ech: Option<&[u8]>) -> Vec<u8> {
+        let name = b"test\0";
+        let bool_cnt = 29usize;
+        let num_cnt = 1usize;
+        let str_cnt = 38usize;
+        let num_bytes = if magic == 0x021e { 4 } else { 2 };
+        let str_tbl: Vec<u8> = match ech {
+            Some(seq) => seq.iter().copied().chain([0]).collect(),
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for w in [magic, name.len() as u16, bool_cnt as u16, num_cnt as u16, str_cnt as u16, str_tbl.len() as u16] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(name);
+        let mut bools = vec![0u8; bool_cnt];
+        if bce {
+            bools[28] = 1;
+        }
+        out.extend_from_slice(&bools);
+        if !out.len().is_multiple_of(2) {
+            out.push(0);
+        }
+        out.extend(std::iter::repeat_n(0u8, num_cnt * num_bytes));
+        for idx in 0..str_cnt {
+            let off: i16 = if idx == 37 && ech.is_some() { 0 } else { -1 };
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.extend_from_slice(&str_tbl);
+        out
+    }
+
+    #[test]
+    fn supports_bce_ech_checks_both_capabilities_and_defaults_conservatively() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write_ti = |term: &str, magic: u16, bce: bool, ech: Option<&[u8]>| {
+            let path = tmp.path().join(term);
+            std::fs::write(&path, fake_terminfo_bytes(magic, bce, ech)).unwrap();
+            path
+        };
+        let linux_path = write_ti("linux", 0x011a, true, Some(b"\x1b[%p1%dX"));
+        let dbs: std::collections::HashMap<&str, terminfo::Database> = [
+            ("linux", terminfo::Database::from_path(&linux_path).unwrap()),
+            (
+                "xterm-256color",
+                terminfo::Database::from_buffer(fake_terminfo_bytes(0x021e, true, Some(b"\x1b[%p1%dX"))).unwrap(),
+            ),
+            ("xterm-color", terminfo::Database::from_buffer(fake_terminfo_bytes(0x011a, false, None)).unwrap()),
+            ("tmux-256color", terminfo::Database::from_buffer(fake_terminfo_bytes(0x021e, false, None)).unwrap()),
+            ("bce-only", terminfo::Database::from_buffer(fake_terminfo_bytes(0x011a, true, None)).unwrap()),
+            (
+                "ech-only",
+                terminfo::Database::from_buffer(fake_terminfo_bytes(0x011a, false, Some(b"\x1b[%p1%dX"))).unwrap(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let lookup = |term: &str| dbs.get(term).cloned();
+
+        // Supported: both bce and ech verified
+        assert!(supports_bce_ech_with_db(&env(&[("TERM", "linux")]), lookup));
+        assert!(supports_bce_ech_with_db(&env(&[("TERM", "xterm-256color")]), lookup));
+        assert!(supports_bce_ech_with_db(&env(&[("GHOSTTY_RESOURCES_DIR", "/r"), ("TERM", "xterm-ghostty")]), lookup));
+
+        // Missing either bce or ech -> false
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "bce-only")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "ech-only")]), lookup));
+
+        // Unsupported / multiplexers -> false (even if outer terminal supports both)
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "xterm-color")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "tmux-256color")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "dumb")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "xterm-256color"), ("TMUX", "/tmp/x")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "xterm-256color"), ("STY", "123.pts-0")]), lookup));
+        assert!(!supports_bce_ech_with_db(
+            &env(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "Apple_Terminal")]),
+            lookup
+        ));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "xterm-256color"), ("TERM_PROGRAM", "iTerm.app")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "xterm-256color"), ("KITTY_WINDOW_ID", "1")]), lookup));
+
+        // Unknown / unset TERM -> conservatively false
+        assert!(!supports_bce_ech_with_db(&env(&[("TERM", "unknown-custom-term")]), lookup));
+        assert!(!supports_bce_ech_with_db(&env(&[]), lookup));
+        assert!(!supports_bce_ech(&env(&[("TERM", "unknown-custom-term")])));
+        assert!(!supports_bce_ech(&env(&[])));
     }
 }
