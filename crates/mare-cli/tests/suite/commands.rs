@@ -2577,3 +2577,137 @@ async fn tui_help_includes_local_only_commands() {
     })
     .await
 }
+
+#[tokio::test]
+async fn tilde_completion_uses_native_home_when_home_env_unset() {
+    local(async {
+        let env = TestEnv::new().await;
+        let mut b = env.host().faux(json!([])).no_session();
+        b.opts.mode = mare_shared::ui::Mode::Tui;
+        let h = b.build().await;
+        expose(&h);
+        fake_ui(&h).await;
+
+        let got: String = eval(
+            &h,
+            r#"
+            local orig_getenv = os.getenv
+            local orig_list = mare.fs.list
+            local listed = {}
+            os.getenv = function(name)
+                if name == "HOME" then return nil end
+                return orig_getenv(name)
+            end
+            mare.fs.list = function(dir)
+                listed[#listed + 1] = dir
+                if dir == "~/" or dir == "~\\" then
+                    return {
+                        { name = "native-home-file.txt", kind = "file" },
+                        { name = "subdir", kind = "dir" },
+                    }
+                end
+                return orig_list(dir)
+            end
+            local orig_os = mare.os
+            mare.os = "linux"
+            local items = mare.ui.completion.collect({
+                token = "~/",
+                start = 5,
+                line_index = 0,
+                text = "open ~/",
+                force = true,
+            })
+            local bare_items = mare.ui.completion.collect({
+                token = "~",
+                start = 5,
+                line_index = 0,
+                text = "open ~",
+                force = true,
+            })
+            mare.os = "windows"
+            local win_items = mare.ui.completion.collect({
+                token = "~\\",
+                start = 5,
+                line_index = 0,
+                text = "open ~\\",
+                force = true,
+            })
+            local win_bare_items = mare.ui.completion.collect({
+                token = "~",
+                start = 5,
+                line_index = 0,
+                text = "open ~",
+                force = true,
+            })
+            mare.os = orig_os
+            -- Overlapping path completions must not clobber each other across async `mare.fs.list` yields
+            -- or leak `dir` / `base` into `_G`.
+            local enter_tx, enter_rx = mare.task.channel()
+            local release_tx, release_rx = mare.task.channel()
+            local res_a, res_b
+            mare.fs.list = function(list_arg)
+                if list_arg == "a/" then
+                    enter_tx:send(true)
+                    release_rx:recv()
+                    return { { name = "alpha", kind = "file" } }
+                elseif list_arg == "b/" then
+                    return { { name = "beta", kind = "file" } }
+                end
+                return orig_list(list_arg)
+            end
+            local task_a = mare.task.spawn(function()
+                res_a = mare.ui.completion.collect({
+                    token = "a/al",
+                    start = 5,
+                    line_index = 0,
+                    text = "open a/al",
+                    force = true,
+                })
+            end)
+            enter_rx:recv()
+            res_b = mare.ui.completion.collect({
+                token = "b/be",
+                start = 5,
+                line_index = 0,
+                text = "open b/be",
+                force = true,
+            })
+            release_tx:send(true)
+            task_a:wait()
+
+            os.getenv = orig_getenv
+            mare.fs.list = orig_list
+            return mare.json.encode({
+                listed = listed,
+                items = items,
+                bare_items = bare_items,
+                win_items = win_items,
+                win_bare_items = win_bare_items,
+                res_a = res_a,
+                res_b = res_b,
+                leaked_dir = _G.dir ~= nil,
+                leaked_base = _G.base ~= nil,
+            })
+            "#,
+        )
+        .await;
+        let v: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!(
+            v["listed"],
+            json!(["~/", "~/", "~\\", "~\\"]),
+            "tilde completion must pass raw tilde dir to mare.fs.list instead of rewriting via HOME: {v}"
+        );
+        assert_eq!(v["items"][0]["label"], "~/native-home-file.txt", "{v}");
+        assert_eq!(v["items"][1]["label"], "~/subdir/", "{v}");
+        assert_eq!(v["bare_items"][1]["label"], "~/subdir/", "{v}");
+        assert_eq!(v["win_items"][0]["label"], "~\\native-home-file.txt", "{v}");
+        assert_eq!(v["win_items"][1]["label"], "~\\subdir\\", "{v}");
+        assert_eq!(v["win_bare_items"][1]["label"], "~\\subdir\\", "{v}");
+        assert_eq!(v["res_a"][0]["label"], "a/alpha", "{v}");
+        assert_eq!(v["res_b"][0]["label"], "b/beta", "{v}");
+        assert_eq!(v["leaked_dir"], false, "complete_paths must not pollute _G.dir: {v}");
+        assert_eq!(v["leaked_base"], false, "complete_paths must not pollute _G.base: {v}");
+        h.shutdown().await;
+    })
+    .await
+}
