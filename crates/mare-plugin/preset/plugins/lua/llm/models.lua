@@ -931,13 +931,24 @@ return function(D)
 		return m and params.select(m, { only = { effort = true } }).wanted.effort or nil
 	end
 	-- Drop only the transient choice; remembered/configured defaults stay intact.
-	function llm.reset_session_effort(self, caller)
-		local m = self:current(caller)
+	function llm.reset_session_effort(self, caller, opts)
+		local target = type(opts) == "table" and opts.model or nil
+		local m
+		if target ~= nil then
+			m = self:resolve(caller, target)
+			if not m then
+				lib.fail("llm.unknown_model", ("unknown model: %s"):format(tostring(target)))
+			end
+		else
+			m = self:current(caller)
+		end
 		if m and state.params[m.ref] then
 			state.params[m.ref].effort = nil
 		end
-		state.scoped_params = {}
-		state.scoped_cleared = {}
+		if not (type(opts) == "table" and opts.keep_scopes == true) then
+			state.scoped_params = {}
+			state.scoped_cleared = {}
+		end
 	end
 	--- the provider can't serve without credentials it lacks — the readiness rule
 	--- (llm/readiness.lua missing_credentials): a provider that needs none (faux without a
@@ -1009,7 +1020,16 @@ return function(D)
 	--- select_effort(effort, opts?): internal helper behind set_effort and restore_selection.
 	local function select_effort(self, caller, e, opts)
 		local save = resolve_save(opts, "target", "effort target")
-		local m = self:current(caller)
+		local cur = self:current(caller)
+		local m
+		if opts and opts.target_model ~= nil then
+			m = self:resolve(caller, opts.target_model)
+			if not m then
+				lib.fail("llm.unknown_model", ("unknown model: %s"):format(tostring(opts.target_model)))
+			end
+		else
+			m = cur
+		end
 		if not m then
 			lib.fail("llm.no_effort", "no model selected")
 		end
@@ -1053,7 +1073,9 @@ return function(D)
 				self:remember_param(caller, m.ref, "effort", e)
 			end
 		end
-		emit_model_changed(self, caller, m, opts, not updates_global, true)
+		if not (opts and opts.target_model) or (cur and cur.ref == m.ref) then
+			emit_model_changed(self, caller, m, opts, not updates_global, true)
+		end
 	end
 
 	--- set_effort(effort, opts?): the public setter (RPC `llm.set_effort`)
@@ -1077,7 +1099,12 @@ return function(D)
 			select_model(self, caller, selection.model, { save = false, restoring = true, checked = true })
 		end
 		if selection.effort ~= nil then
-			select_effort(self, caller, selection.effort, { save = false, restoring = true, checked = true })
+			select_effort(self, caller, selection.effort, {
+				save = false,
+				restoring = true,
+				checked = true,
+				target_model = selection.target_model,
+			})
 		end
 		return {}
 	end
