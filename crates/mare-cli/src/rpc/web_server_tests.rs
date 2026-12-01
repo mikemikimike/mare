@@ -638,10 +638,12 @@ async fn web_static_assets_fallback_traversal_symlink_and_pkg_manifest() {
         .unwrap();
 
     match reg.resolve_asset("GET", "/app/main.js") {
-        mare_host::AssetResolve::File { content_type, bytes, head_only } => {
+        mare_host::AssetResolve::File { content_type, bytes, head_only, cache_control, etag, .. } => {
             assert_eq!(content_type, "application/javascript; charset=utf-8");
             assert_eq!(bytes, b"console.log(1);");
             assert!(!head_only);
+            assert_eq!(cache_control, "private, no-cache");
+            assert!(etag.starts_with("\"sha256-") && etag.ends_with('"'));
         }
         other => panic!("unexpected resolve: {other:?}"),
     }
@@ -1415,8 +1417,9 @@ async fn head_asset_validates_without_reading_body_and_get_serves_off_localset()
                 .unwrap();
 
             match manager.web().resolve_asset("HEAD", "/assets/large.bin") {
-                mare_host::AssetResolve::File { content_type, bytes, head_only } => {
+                mare_host::AssetResolve::File { content_type, content_length, bytes, head_only, .. } => {
                     assert_eq!(content_type, "application/octet-stream");
+                    assert_eq!(content_length, large_payload.len() as u64);
                     assert!(head_only);
                     assert!(bytes.is_empty(), "HEAD must not read body bytes into memory");
                 }
@@ -2300,6 +2303,1587 @@ async fn idle_ws_connection_closes_immediately_on_token_rotation() {
 
             srv.shutdown().await;
             let _ = rpc.manager.shutdown_all().await;
+            drop(guard);
+        })
+        .await;
+}
+
+fn build_manifest_for_dir(
+    plugin: &str,
+    dist_dir: &std::path::Path,
+    source_commit: Option<&str>,
+    release_tag: Option<&str>,
+) -> String {
+    use sha2::Digest as _;
+    let mut entries = Vec::new();
+    let mut raw_entries: Vec<(String, u64, [u8; 32])> = Vec::new();
+    let mut stack = vec![(dist_dir.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().unwrap().to_str().unwrap().to_string();
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if p.is_dir() {
+                stack.push((p, rel));
+            } else {
+                let bytes = std::fs::read(&p).unwrap();
+                let raw: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+                let hex = hex::encode(raw);
+                entries.push(json!({ "path": rel, "size": bytes.len(), "sha256": format!("sha256:{hex}") }));
+                raw_entries.push((rel, bytes.len() as u64, raw));
+            }
+        }
+    }
+    let dist_digest =
+        mare_host::web_assets::compute_dist_digest(raw_entries.iter().map(|(p, sz, h)| (p.as_str(), *sz, h)));
+    let mut manifest = json!({
+        "schema_version": 1,
+        "plugin": plugin,
+        "dist_digest": dist_digest,
+        "files": entries,
+    });
+    if let Some(sc) = source_commit {
+        manifest["source_commit"] = json!(sc);
+    }
+    if let Some(rt) = release_tag {
+        manifest["release_tag"] = json!(rt);
+    }
+    serde_json::to_string_pretty(&manifest).unwrap()
+}
+
+fn split_http_head_body(raw: &str) -> (String, String) {
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw, ""));
+    (head.to_string(), body.to_string())
+}
+
+fn header_value(head: &str, name: &str) -> Option<String> {
+    let needle = format!("{}:", name.to_ascii_lowercase());
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && format!("{}:", k.trim().to_ascii_lowercase()) == needle
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+async fn duplex_http_request(
+    rpc: Rc<RpcRuntime>,
+    token: &str,
+    bind_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    is_loopback_bind: bool,
+    has_tls: bool,
+    req: &str,
+) -> String {
+    let token = token.to_string();
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let srv_fut = tokio::task::spawn_local(async move {
+        crate::web::serve_test_http_with_transport(
+            server,
+            rpc,
+            &token,
+            bind_addr,
+            peer_addr,
+            is_loopback_bind,
+            has_tls,
+        )
+        .await;
+    });
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut buf)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), srv_fut).await;
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+#[tokio::test]
+async fn declarative_panel_merge_conflict_and_untrusted_isolation() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::rpc::rpc_harness::EnvGuard::set("MARE_HOME", home.path());
+            let dir = tempfile::tempdir().unwrap();
+
+            // 1. Same active source + same asset root with identical normalized spec merges cleanly;
+            //    conflicting spec emits webserver.panel_conflict and stops publishing that conflicting panel.
+            let plugin_dir = dir.path().join(".mare/plugins/dual-decl");
+            std::fs::create_dir_all(plugin_dir.join("dist/panels")).unwrap();
+            std::fs::write(plugin_dir.join("dist/index.html"), "<html>ok</html>").unwrap();
+            std::fs::write(plugin_dir.join("dist/panels/same.html"), "<html>same</html>").unwrap();
+            std::fs::write(plugin_dir.join("dist/panels/clash.html"), "<html>clash</html>").unwrap();
+            std::fs::write(
+                plugin_dir.join("init.lua"),
+                r#"
+return {
+  name = "dual-decl",
+  web = {
+    dir = "dist",
+    panels = {
+      {
+        panel_id = "same",
+        title = "Same Panel",
+        slot = "sidebar",
+        entry = "panels/same.html",
+        requires_services = { { service = "usage", methods = { "list", "get" } } },
+      },
+      {
+        panel_id = "clash",
+        title = "Lua Title",
+        slot = "main",
+        entry = "panels/clash.html",
+      },
+    },
+  },
+  apply = function() end,
+}
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                plugin_dir.join("mare-plugin.toml"),
+                r#"
+name = "dual-decl"
+[web]
+dir = "dist"
+
+[[web.panels]]
+panel_id = "same"
+title = "Same Panel"
+slot = "sidebar"
+entry = "panels/same.html"
+scope = "session"
+requires_services = [{ service = "usage", methods = ["get", "list"] }]
+requires_remote_admin = false
+order = 0
+
+[[web.panels]]
+panel_id = "clash"
+title = "TOML Title"
+slot = "main"
+entry = "panels/clash.html"
+"#,
+            )
+            .unwrap();
+
+            // 2. Untrusted / disabled isolation using the exact same valid plugin fixture across 3 states:
+            //    (a) trusted + enabled -> mounted with panel
+            //    (b) untrusted workspace -> excluded
+            //    (c) trusted + explicitly disabled -> excluded
+            let iso_dir = tempfile::tempdir().unwrap();
+            let iso_plugin = iso_dir.path().join(".mare/plugins/iso-ui");
+            std::fs::create_dir_all(iso_plugin.join("dist/panels")).unwrap();
+            std::fs::write(iso_plugin.join("dist/index.html"), "<html>iso</html>").unwrap();
+            std::fs::write(iso_plugin.join("dist/panels/overview.html"), "<html>iso-panel</html>").unwrap();
+            std::fs::write(
+                iso_plugin.join("web-build.json"),
+                build_manifest_for_dir("iso-ui", &iso_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                iso_plugin.join("mare-plugin.toml"),
+                r#"
+name = "iso-ui"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "overview"
+title = "Iso Overview"
+slot = "sidebar"
+entry = "panels/overview.html"
+"#,
+            )
+            .unwrap();
+            std::fs::write(iso_plugin.join("init.lua"), "return { name = \"iso-ui\", apply = function() end }\n")
+                .unwrap();
+
+            let opts = HostOptions {
+                cwd: dir.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager = mare_host::HostManager::new();
+            let rt = manager.create_session(opts.clone()).await.unwrap();
+
+            let conflicts = manager.web().panel_conflicts();
+            assert_eq!(conflicts.len(), 1, "expected 1 panel_conflict: {conflicts:?}");
+            assert_eq!(conflicts[0].code, "webserver.panel_conflict");
+            assert_eq!(conflicts[0].plugin, "dual-decl");
+            assert_eq!(conflicts[0].panel_id, "clash");
+            assert!(
+                rt.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")),
+                "kernel problems must surface webserver.panel_conflict: {:?}",
+                rt.host.kernel.problems()
+            );
+
+            let snap = manager.web().assets_snapshot();
+            let dual = snap.iter().find(|a| a.plugin.as_deref() == Some("dual-decl")).expect("dual-decl mounted");
+            let published_ids: Vec<&str> = dual.panels.iter().map(|p| p.panel_id.as_str()).collect();
+            assert_eq!(published_ids, vec!["same"], "conflicting panel must not be published");
+            assert!(!snap.iter().any(|a| a.plugin.as_deref() == Some("iso-ui")));
+
+            // Conflicting build_manifest declarations from same source also emit webserver.panel_conflict.
+            let bm_dir = dir.path().join(".mare/plugins/bm-clash");
+            std::fs::create_dir_all(bm_dir.join("dist")).unwrap();
+            std::fs::write(bm_dir.join("dist/index.html"), "<html>bm</html>").unwrap();
+            std::fs::write(
+                bm_dir.join("init.lua"),
+                r#"return { name = "bm-clash", web = { dir = "dist", build_manifest = "a.json" }, apply = function() end }"#,
+            )
+            .unwrap();
+            std::fs::write(
+                bm_dir.join("mare-plugin.toml"),
+                "name = \"bm-clash\"\n[web]\ndir = \"dist\"\nbuild_manifest = \"b.json\"\n",
+            )
+            .unwrap();
+            let manager_bm = mare_host::HostManager::new();
+            let _rt_bm = manager_bm.create_session(opts).await.unwrap();
+            let bm_conflicts = manager_bm.web().panel_conflicts();
+            assert!(
+                bm_conflicts
+                    .iter()
+                    .any(|c| c.code == "webserver.panel_conflict" && c.plugin == "bm-clash" && c.panel_id == "*"),
+                "conflicting build_manifest must emit webserver.panel_conflict: {bm_conflicts:?}"
+            );
+            let _ = manager_bm.shutdown_all().await;
+
+            let opts_iso_trusted = HostOptions {
+                cwd: iso_dir.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager_trusted = mare_host::HostManager::new();
+            let _rt_t = manager_trusted.create_session(opts_iso_trusted).await.unwrap();
+            let trusted_snap = manager_trusted.web().assets_snapshot();
+            let iso_mounted = trusted_snap
+                .iter()
+                .find(|a| a.plugin.as_deref() == Some("iso-ui"))
+                .expect("trusted + enabled fixture must mount");
+            assert_eq!(iso_mounted.panels.len(), 1);
+            assert_eq!(iso_mounted.panels[0].panel_id, "overview");
+
+            let opts_untrusted = HostOptions {
+                cwd: iso_dir.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: false,
+                project_trusted: false,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager2 = mare_host::HostManager::new();
+            let _rt2 = manager2.create_session(opts_untrusted).await.unwrap();
+            assert!(
+                !manager2.web().assets_snapshot().iter().any(|a| a.plugin.as_deref() == Some("iso-ui")),
+                "untrusted project must not activate web manifest"
+            );
+
+            let opts_disabled = HostOptions {
+                cwd: iso_dir.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": {
+                        "permissions": { "enabled": false },
+                        "iso-ui": { "enabled": false },
+                    },
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager_disabled = mare_host::HostManager::new();
+            let _rt_d = manager_disabled.create_session(opts_disabled).await.unwrap();
+            assert!(
+                !manager_disabled.web().assets_snapshot().iter().any(|a| a.plugin.as_deref() == Some("iso-ui")),
+                "explicitly disabled plugin must not activate web manifest"
+            );
+
+            let _ = manager.shutdown_all().await;
+            let _ = manager_trusted.shutdown_all().await;
+            let _ = manager2.shutdown_all().await;
+            let _ = manager_disabled.shutdown_all().await;
+            drop(guard);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn multi_session_shared_mount_generation_upgrade_and_cross_host_panel_uniqueness() {
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::rpc::rpc_harness::EnvGuard::set("MARE_HOME", home.path());
+
+            // Multi-session shared mount upgrades generation (`asset_epoch`, snapshot,
+            // panels, and provenance metadata) atomically without hitting `asset_conflict`.
+            let ws_shared = tempfile::tempdir().unwrap();
+            let shared_plugin = ws_shared.path().join(".mare/plugins/shared-gen");
+            std::fs::create_dir_all(shared_plugin.join("dist/panels")).unwrap();
+            std::fs::write(shared_plugin.join("dist/index.html"), "<html>v1</html>").unwrap();
+            std::fs::write(shared_plugin.join("dist/panels/main.html"), "<html>panel-v1</html>").unwrap();
+            std::fs::write(
+                shared_plugin.join("web-build.json"),
+                build_manifest_for_dir("shared-gen", &shared_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                shared_plugin.join("init.lua"),
+                "return { name = \"shared-gen\", apply = function() end }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                shared_plugin.join("mare-plugin.toml"),
+                r#"
+name = "shared-gen"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "main"
+title = "Main V1"
+slot = "main"
+entry = "panels/main.html"
+"#,
+            )
+            .unwrap();
+            git(ws_shared.path(), &["init", "-b", "main"]);
+            git(ws_shared.path(), &["add", "-A"]);
+            git(ws_shared.path(), &["commit", "-q", "-m", "v1"]);
+            let commit1 = git(ws_shared.path(), &["rev-parse", "HEAD"]);
+
+            let opts_shared = HostOptions {
+                cwd: ws_shared.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager = mare_host::HostManager::new();
+            let rt1 = manager.create_session(opts_shared.clone()).await.unwrap();
+            let sid1 = rt1.session_id.clone();
+            let rt2 = manager.create_session(opts_shared).await.unwrap();
+            let sid2 = rt2.session_id.clone();
+
+            let gen1 = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("shared-gen"))
+                .expect("shared-gen gen1 mounted");
+            assert_eq!(gen1.owners.len(), 2);
+            assert_eq!(gen1.commit.as_deref(), Some(commit1.as_str()));
+            let d1_hex = gen1.verified_index.as_ref().unwrap().dist_hex.clone();
+
+            // Mutate dist + manifest + git commit (provenance_status stays `local_dev`, commit metadata changes!).
+            std::fs::write(shared_plugin.join("dist/index.html"), "<html>v2</html>").unwrap();
+            std::fs::write(shared_plugin.join("dist/panels/main.html"), "<html>panel-v2</html>").unwrap();
+            std::fs::write(shared_plugin.join("dist/panels/extra.html"), "<html>panel-extra</html>").unwrap();
+            std::fs::write(
+                shared_plugin.join("web-build.json"),
+                build_manifest_for_dir("shared-gen", &shared_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                shared_plugin.join("mare-plugin.toml"),
+                r#"
+name = "shared-gen"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "main"
+title = "Main V2"
+slot = "main"
+entry = "panels/main.html"
+[[web.panels]]
+panel_id = "extra"
+title = "Extra"
+slot = "sidebar"
+entry = "panels/extra.html"
+"#,
+            )
+            .unwrap();
+            git(ws_shared.path(), &["add", "-A"]);
+            git(ws_shared.path(), &["commit", "-q", "-m", "v2"]);
+            let commit2 = git(ws_shared.path(), &["rev-parse", "HEAD"]);
+            assert_ne!(commit1, commit2);
+
+            // Session 1 syncs while session 2 still shares the mount -> upgrades atomically, zero asset_conflict.
+            rt1.host.sync_web_assets();
+            assert!(
+                !rt1.host.kernel.problems().iter().any(|p| p.contains("asset_conflict")),
+                "shared mount reload must not fail with asset_conflict: {:?}",
+                rt1.host.kernel.problems()
+            );
+
+            let gen2 = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("shared-gen"))
+                .expect("shared-gen gen2 mounted");
+            assert_ne!(gen2.asset_epoch, gen1.asset_epoch, "asset_epoch must rotate on generation upgrade");
+            assert_ne!(gen2.dist_digest, gen1.dist_digest, "dist_digest must update to gen2");
+            assert_eq!(gen2.commit.as_deref(), Some(commit2.as_str()), "commit provenance must update to commit2");
+            assert_eq!(gen2.panels.len(), 2, "panels must update to gen2");
+            assert_eq!(gen2.owners.len(), 2, "both active hosts must retain ownership across upgrade");
+
+            let d2_hex = gen2.verified_index.as_ref().unwrap().dist_hex.clone();
+            assert!(
+                matches!(
+                    manager.web().resolve_asset("GET", &format!("/_mare/assets/v1/{d1_hex}/panels/main.html")),
+                    mare_host::AssetResolve::NotFound
+                ),
+                "old generation dist_hex must no longer resolve"
+            );
+            match manager.web().resolve_asset("GET", &format!("/_mare/assets/v1/{d2_hex}/panels/main.html")) {
+                mare_host::AssetResolve::File { bytes, .. } => {
+                    assert_eq!(String::from_utf8_lossy(&bytes), "<html>panel-v2</html>");
+                }
+                other => panic!("expected gen2 panel bytes, got {other:?}"),
+            }
+
+            // Closing session 1 preserves gen2 via session 2's inherited ownership; closing session 2 removes it.
+            manager.close_session(&sid1).await.unwrap();
+            assert!(
+                matches!(
+                    manager.web().resolve_asset("GET", &format!("/_mare/assets/v1/{d2_hex}/panels/main.html")),
+                    mare_host::AssetResolve::File { .. }
+                ),
+                "gen2 must stay alive while co-owner session 2 remains active"
+            );
+            manager.close_session(&sid2).await.unwrap();
+            assert!(
+                !manager.web().assets_snapshot().iter().any(|a| a.plugin.as_deref() == Some("shared-gen")),
+                "mount must be removed once last co-owner session closes"
+            );
+
+            // Multi-session Lua `def.web` lifecycle: reloading one co-owner via `reload_all()`
+            // upgrades the shared mount, and a subsequent `reload_config()` on an un-reloaded
+            // co-owner holding the stale Lua definition must not downgrade the newer generation.
+            let ws_lua = tempfile::tempdir().unwrap();
+            let lua_plugin = ws_lua.path().join(".mare/plugins/lua-gen");
+            std::fs::create_dir_all(lua_plugin.join("dist/panels")).unwrap();
+            std::fs::write(lua_plugin.join("dist/index.html"), "<html>lua-v1</html>").unwrap();
+            std::fs::write(lua_plugin.join("dist/panels/p1.html"), "<html>p1</html>").unwrap();
+            std::fs::write(
+                lua_plugin.join("web-build.json"),
+                build_manifest_for_dir("lua-gen", &lua_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                lua_plugin.join("init.lua"),
+                r#"return {
+  name = "lua-gen",
+  web = {
+    dir = "dist",
+    build_manifest = "web-build.json",
+    panels = {
+      { panel_id = "p1", title = "P1", slot = "sidebar", entry = "panels/p1.html" },
+    },
+  },
+  apply = function() end,
+}"#,
+            )
+            .unwrap();
+            std::fs::create_dir_all(home.path().join("config")).unwrap();
+            std::fs::write(
+                home.path().join("config/init.lua"),
+                "mare.setup { model = \"faux/echo\", plugins = { permissions = { enabled = false } } }\n",
+            )
+            .unwrap();
+            let opts_lua = HostOptions {
+                cwd: ws_lua.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: true,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let rt_lua1 = manager.create_session(opts_lua.clone()).await.unwrap();
+            let sid_lua1 = rt_lua1.session_id.clone();
+            let rt_lua2 = manager.create_session(opts_lua).await.unwrap();
+            let sid_lua2 = rt_lua2.session_id.clone();
+            let lua_gen1 = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen gen1 mounted");
+            assert_eq!(lua_gen1.panels.len(), 1);
+            assert_eq!(lua_gen1.owners.len(), 2);
+
+            // Earlier-booted host 1 (with lower `def_revision` than host 2) shares the identical Lua source
+            // hash: updating dist/web-build.json on disk without touching `init.lua` and running `reload_config()`
+            // on host 1 MUST upgrade the shared mount cleanly.
+            std::fs::write(lua_plugin.join("dist/index.html"), "<html>lua-v1-dist-refresh</html>").unwrap();
+            std::fs::write(
+                lua_plugin.join("web-build.json"),
+                build_manifest_for_dir("lua-gen", &lua_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            let _ = rt_lua1.host.reload_config().await.unwrap();
+            let lua_gen_disk = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen disk upgrade mounted");
+            assert_ne!(lua_gen_disk.asset_epoch, lua_gen1.asset_epoch);
+            assert_ne!(lua_gen_disk.dist_digest, lua_gen1.dist_digest);
+            assert_eq!(lua_gen_disk.owners.len(), 2);
+
+            // Update Lua `def.web` + dist + manifest on disk and reload host 1 via real `reload_all()`.
+            std::fs::write(lua_plugin.join("dist/panels/p2.html"), "<html>p2</html>").unwrap();
+            std::fs::write(
+                lua_plugin.join("web-build.json"),
+                build_manifest_for_dir("lua-gen", &lua_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                lua_plugin.join("init.lua"),
+                r#"return {
+  name = "lua-gen",
+  web = {
+    dir = "dist",
+    build_manifest = "web-build.json",
+    panels = {
+      { panel_id = "p1", title = "P1", slot = "sidebar", entry = "panels/p1.html" },
+      { panel_id = "p2", title = "P2", slot = "main", entry = "panels/p2.html" },
+    },
+  },
+  apply = function() end,
+}"#,
+            )
+            .unwrap();
+            let _ = rt_lua1.host.reload_all().await.unwrap();
+            let lua_gen2 = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen gen2 mounted");
+            assert_ne!(lua_gen2.asset_epoch, lua_gen1.asset_epoch);
+            assert_ne!(lua_gen2.dist_digest, lua_gen1.dist_digest);
+            assert_eq!(lua_gen2.panels.len(), 2);
+
+            // Un-reloaded co-owner host 2 calls `reload_config()` (still holding older Lua `def.web`):
+            // authoritative gen2 snapshot, panels, and asset_epoch must NOT be downgraded to gen1.
+            let _ = rt_lua2.host.reload_config().await.unwrap();
+            let lua_after_stale_sync = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen stays mounted");
+            assert_eq!(lua_after_stale_sync.asset_epoch, lua_gen2.asset_epoch);
+            assert_eq!(lua_after_stale_sync.dist_digest, lua_gen2.dist_digest);
+            assert_eq!(lua_after_stale_sync.panels.len(), 2);
+            assert_eq!(lua_after_stale_sync.owners.len(), 2);
+
+            // Move `[web]` from `init.lua` to `mare-plugin.toml` (`from_lua: false`) and reload host 1;
+            // un-reloaded host 2 (still holding old `init.lua` `def.web`) running `reload_config()` must
+            // NOT downgrade back to the stale Lua definition.
+            std::fs::write(lua_plugin.join("dist/panels/toml_only.html"), "<html>toml</html>").unwrap();
+            std::fs::write(
+                lua_plugin.join("web-build.json"),
+                build_manifest_for_dir("lua-gen", &lua_plugin.join("dist"), None, None),
+            )
+            .unwrap();
+            std::fs::write(
+                lua_plugin.join("init.lua"),
+                "return { name = \"lua-gen\", apply = function() end }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                lua_plugin.join("mare-plugin.toml"),
+                r#"
+name = "lua-gen"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "toml_only"
+title = "TOML Only"
+slot = "main"
+entry = "panels/toml_only.html"
+"#,
+            )
+            .unwrap();
+            let _ = rt_lua1.host.reload_all().await.unwrap();
+            let lua_gen3 = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen moved to TOML mounted");
+            assert_ne!(lua_gen3.asset_epoch, lua_gen2.asset_epoch);
+            assert_eq!(
+                lua_gen3.panels.iter().map(|p| p.panel_id.as_str()).collect::<Vec<_>>(),
+                vec!["toml_only"]
+            );
+
+            let _ = rt_lua2.host.reload_config().await.unwrap();
+            let lua_after_toml_move = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.plugin.as_deref() == Some("lua-gen"))
+                .expect("lua-gen stays on TOML generation");
+            assert_eq!(lua_after_toml_move.asset_epoch, lua_gen3.asset_epoch);
+            assert_eq!(lua_after_toml_move.dist_digest, lua_gen3.dist_digest);
+            assert_eq!(
+                lua_after_toml_move.panels.iter().map(|p| p.panel_id.as_str()).collect::<Vec<_>>(),
+                vec!["toml_only"]
+            );
+            assert_eq!(lua_after_toml_move.owners.len(), 2);
+
+            manager.close_session(&sid_lua1).await.unwrap();
+            manager.close_session(&sid_lua2).await.unwrap();
+
+            // HostManager-wide panel uniqueness across distinct hosts, sources, and prefixes.
+            let ws_a = tempfile::tempdir().unwrap();
+            let pa = ws_a.path().join(".mare/plugins/cross-ui");
+            std::fs::create_dir_all(pa.join("dist/panels")).unwrap();
+            std::fs::write(pa.join("dist/index.html"), "<html>a</html>").unwrap();
+            std::fs::write(pa.join("dist/panels/overview.html"), "<html>a-panel</html>").unwrap();
+            std::fs::write(
+                pa.join("init.lua"),
+                r#"return {
+  name = "cross-ui",
+  web = {
+    dir = "dist",
+    prefix = "/ui-a",
+    panels = { { panel_id = "overview", title = "A", slot = "sidebar", entry = "panels/overview.html" } },
+  },
+  apply = function() end,
+}"#,
+            )
+            .unwrap();
+
+            let ws_b = tempfile::tempdir().unwrap();
+            let pb = ws_b.path().join(".mare/plugins/cross-ui");
+            std::fs::create_dir_all(pb.join("dist/panels")).unwrap();
+            std::fs::write(pb.join("dist/index.html"), "<html>b</html>").unwrap();
+            std::fs::write(pb.join("dist/panels/overview.html"), "<html>b-panel</html>").unwrap();
+            std::fs::write(
+                pb.join("init.lua"),
+                r#"return {
+  name = "cross-ui",
+  web = {
+    dir = "dist",
+    prefix = "/ui-b",
+    panels = { { panel_id = "overview", title = "B", slot = "sidebar", entry = "panels/overview.html" } },
+  },
+  apply = function() end,
+}"#,
+            )
+            .unwrap();
+
+            let ws_c = tempfile::tempdir().unwrap();
+            let pc = ws_c.path().join(".mare/plugins/unrelated-ui");
+            std::fs::create_dir_all(pc.join("dist")).unwrap();
+            std::fs::write(pc.join("dist/index.html"), "<html>c</html>").unwrap();
+            std::fs::write(
+                pc.join("init.lua"),
+                r#"return { name = "unrelated-ui", web = { dir = "dist" }, apply = function() end }"#,
+            )
+            .unwrap();
+
+            let make_opts = |cwd: &std::path::Path| HostOptions {
+                cwd: cwd.to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+
+            let rta = manager.create_session(make_opts(ws_a.path())).await.unwrap();
+            assert!(manager.web().panel_conflicts().is_empty());
+            let epoch_a_initial =
+                manager.web().assets_snapshot().into_iter().find(|a| a.prefix == "/ui-a").unwrap().asset_epoch;
+
+            let rtb = manager.create_session(make_opts(ws_b.path())).await.unwrap();
+            let sidb = rtb.session_id.clone();
+            let conflicts = manager.web().panel_conflicts();
+            assert!(
+                conflicts.iter().any(|c| c.code == "webserver.panel_conflict"
+                    && c.plugin == "cross-ui"
+                    && c.panel_id == "overview"),
+                "cross-host panel conflict must be reported across distinct prefixes: {conflicts:?}"
+            );
+            assert!(
+                rta.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")),
+                "first host kernel must also surface webserver.panel_conflict on cross-host collision"
+            );
+            assert!(
+                rtb.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")),
+                "second host kernel must surface webserver.panel_conflict"
+            );
+            let snap_both = manager.web().assets_snapshot();
+            let ma = snap_both.iter().find(|a| a.prefix == "/ui-a").unwrap();
+            let mb = snap_both.iter().find(|a| a.prefix == "/ui-b").unwrap();
+            assert!(ma.panels.is_empty(), "mount A must quarantine conflicting panel: {ma:?}");
+            assert!(mb.panels.is_empty(), "mount B must quarantine conflicting panel: {mb:?}");
+            assert_ne!(ma.asset_epoch, epoch_a_initial, "quarantining mount A must rotate asset_epoch");
+
+            // Even while quarantined from `panels` discovery, HTTP panel security classification must still
+            // enforce non-loopback TLS (403 on plain HTTP non-loopback, 200 on non-loopback TLS).
+            let conflict_token = "conflict-panel-tls-test-token-01234567";
+            let conflict_opts = HostOptions {
+                cwd: ws_a.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                    "webserver": {
+                        "enabled": true,
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "token": conflict_token,
+                    }
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let conflict_rpc = RpcRuntime::new(
+                manager.clone(),
+                conflict_opts,
+                rta.host.clone(),
+                Some(rta.session_id.clone()),
+                false,
+            );
+            let remote_bind: SocketAddr = "192.0.2.10:8443".parse().unwrap();
+            let remote_peer: SocketAddr = "192.0.2.99:54321".parse().unwrap();
+            let quarantined_panel_req = format!(
+                "GET /ui-a/panels/overview.html HTTP/1.1\r\nHost: {remote_bind}\r\nAuthorization: Bearer {conflict_token}\r\nConnection: close\r\n\r\n"
+            );
+            let plain_quarantined = duplex_http_request(
+                conflict_rpc.clone(),
+                conflict_token,
+                remote_bind,
+                remote_peer,
+                false,
+                false,
+                &quarantined_panel_req,
+            )
+            .await;
+            assert!(
+                plain_quarantined.starts_with("HTTP/1.1 403"),
+                "quarantined panel entry must still be refused on non-loopback plain HTTP: {plain_quarantined}"
+            );
+            let tls_quarantined = duplex_http_request(
+                conflict_rpc,
+                conflict_token,
+                remote_bind,
+                remote_peer,
+                false,
+                true,
+                &quarantined_panel_req,
+            )
+            .await;
+            assert!(
+                tls_quarantined.starts_with("HTTP/1.1 200"),
+                "quarantined panel entry must still be allowed on non-loopback TLS: {tls_quarantined}"
+            );
+
+            // Unrelated host C syncing must NOT wipe existing conflict diagnostics or get spurious problems.
+            let rtc = manager.create_session(make_opts(ws_c.path())).await.unwrap();
+            assert!(
+                manager.web().panel_conflicts().iter().any(|c| c.plugin == "cross-ui" && c.panel_id == "overview"),
+                "unrelated host sync must not clear existing HostManager panel_conflicts"
+            );
+            assert!(!rtc.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")));
+
+            // Closing host B must clear registry diagnostics, clear surviving host A's kernel problem,
+            // restore mount A's panel, and rotate mount A's asset_epoch again.
+            manager.close_session(&sidb).await.unwrap();
+            assert!(
+                manager.web().panel_conflicts().is_empty(),
+                "conflict must clear after closing conflicting host B: {:?}",
+                manager.web().panel_conflicts()
+            );
+            assert!(
+                !rta.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")),
+                "surviving host A kernel problems must clear once conflict resolves: {:?}",
+                rta.host.kernel.problems()
+            );
+            let ma_recovered = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.prefix == "/ui-a")
+                .expect("mount A still active");
+            assert_eq!(ma_recovered.panels.len(), 1);
+            assert_eq!(ma_recovered.panels[0].panel_id, "overview");
+            assert_ne!(
+                ma_recovered.asset_epoch, ma.asset_epoch,
+                "recovering mount A's panel set must rotate asset_epoch"
+            );
+
+            // Direct `unregister_asset()` recovery: re-introduce conflict via host B, then unregister B's mount.
+            let rtb2 = manager.create_session(make_opts(ws_b.path())).await.unwrap();
+            let mb2_id = manager
+                .web()
+                .assets_snapshot()
+                .into_iter()
+                .find(|a| a.prefix == "/ui-b")
+                .expect("mount B2 active")
+                .asset_id;
+            assert!(!manager.web().panel_conflicts().is_empty());
+            assert!(rta.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")));
+            assert!(manager.web().unregister_asset(&mb2_id));
+            assert!(manager.web().panel_conflicts().is_empty());
+            assert!(!rta.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")));
+            let ma_unreg_recovered = manager.web().assets_snapshot().into_iter().find(|a| a.prefix == "/ui-a").unwrap();
+            assert_eq!(ma_unreg_recovered.panels.len(), 1);
+            let _ = rtb2.host.instance_id;
+
+            // Multi-host same-source diagnostic persistence across independent hosts.
+            let ws_dual = tempfile::tempdir().unwrap();
+            let pdual = ws_dual.path().join(".mare/plugins/dual-persist");
+            std::fs::create_dir_all(pdual.join("dist/panels")).unwrap();
+            std::fs::write(pdual.join("dist/index.html"), "<html>d</html>").unwrap();
+            std::fs::write(pdual.join("dist/panels/c.html"), "<html>c</html>").unwrap();
+            std::fs::write(
+                pdual.join("init.lua"),
+                r#"return {
+  name = "dual-persist",
+  web = { dir = "dist", panels = { { panel_id = "c", title = "Lua", slot = "main", entry = "panels/c.html" } } },
+  apply = function() end,
+}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                pdual.join("mare-plugin.toml"),
+                "name = \"dual-persist\"\n[web]\ndir = \"dist\"\n[[web.panels]]\npanel_id = \"c\"\ntitle = \"TOML\"\nslot = \"main\"\nentry = \"panels/c.html\"\n",
+            )
+            .unwrap();
+            let rt_d1 = manager.create_session(make_opts(ws_dual.path())).await.unwrap();
+            let sid_d1 = rt_d1.session_id.clone();
+            let rt_d2 = manager.create_session(make_opts(ws_dual.path())).await.unwrap();
+            let sid_d2 = rt_d2.session_id.clone();
+            assert!(manager.web().panel_conflicts().iter().any(|c| c.plugin == "dual-persist" && c.panel_id == "c"));
+            manager.close_session(&sid_d1).await.unwrap();
+            assert!(
+                manager.web().panel_conflicts().iter().any(|c| c.plugin == "dual-persist" && c.panel_id == "c"),
+                "closing one host must preserve same_source_conflicts while second host remains open"
+            );
+            assert!(rt_d2.host.kernel.problems().iter().any(|p| p.contains("webserver.panel_conflict")));
+            manager.close_session(&sid_d2).await.unwrap();
+            assert!(
+                !manager.web().panel_conflicts().iter().any(|c| c.plugin == "dual-persist"),
+                "same_source_conflicts must clear after last affected host closes"
+            );
+
+            let _ = manager.shutdown_all().await;
+            drop(guard);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn provenance_and_list_assets_states_and_build_manifest_verification() {
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let home = tempfile::tempdir().unwrap();
+            let _home = crate::rpc::rpc_harness::EnvGuard::set("MARE_HOME", home.path());
+
+            let source_commit = "0123456789abcdef0123456789abcdef01234567";
+
+            // 1. Release-verified git package (tagged v1.0.0) with a TOML-only subplugin
+            let rel_repo = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(rel_repo.path().join("dist/panels")).unwrap();
+            std::fs::write(rel_repo.path().join("dist/index.html"), "<html>rel</html>").unwrap();
+            std::fs::write(rel_repo.path().join("dist/panels/overview.html"), "<html>p</html>").unwrap();
+            std::fs::write(
+                rel_repo.path().join("web-build.json"),
+                build_manifest_for_dir("me/rel-ui", &rel_repo.path().join("dist"), Some(source_commit), Some("v1.0.0")),
+            )
+            .unwrap();
+            let sub_dir = rel_repo.path().join("plugins/sub-ui");
+            std::fs::create_dir_all(sub_dir.join("dist")).unwrap();
+            std::fs::write(sub_dir.join("dist/index.html"), "<html>sub</html>").unwrap();
+            std::fs::write(
+                sub_dir.join("web-build.json"),
+                build_manifest_for_dir("sub-ui", &sub_dir.join("dist"), Some(source_commit), Some("v1.0.0")),
+            )
+            .unwrap();
+            std::fs::write(sub_dir.join("init.lua"), "return { name = \"sub-ui\", apply = function() end }\n").unwrap();
+            std::fs::write(
+                sub_dir.join("mare-plugin.toml"),
+                "name = \"sub-ui\"\n[web]\ndir = \"dist\"\nbuild_manifest = \"web-build.json\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                rel_repo.path().join("mare-plugin.toml"),
+                r#"
+name = "rel-ui"
+plugins = ["plugins/sub-ui"]
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "overview"
+title = "Overview"
+slot = "sidebar"
+entry = "panels/overview.html"
+"#,
+            )
+            .unwrap();
+            git(rel_repo.path(), &["init", "-b", "main"]);
+            git(rel_repo.path(), &["add", "-A"]);
+            git(rel_repo.path(), &["commit", "-q", "-m", "release v1.0.0"]);
+            git(rel_repo.path(), &["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
+            let rel_head = git(rel_repo.path(), &["rev-parse", "HEAD"]);
+
+            // 2. Commit-pinned git package (no release_tag)
+            let pin_repo = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(pin_repo.path().join("dist")).unwrap();
+            std::fs::write(pin_repo.path().join("dist/index.html"), "<html>pin</html>").unwrap();
+            std::fs::write(
+                pin_repo.path().join("web-build.json"),
+                build_manifest_for_dir("me/pin-ui", &pin_repo.path().join("dist"), Some(source_commit), None),
+            )
+            .unwrap();
+            std::fs::write(
+                pin_repo.path().join("mare-plugin.toml"),
+                "name = \"pin-ui\"\n[web]\ndir = \"dist\"\nbuild_manifest = \"web-build.json\"\n",
+            )
+            .unwrap();
+            git(pin_repo.path(), &["init", "-b", "main"]);
+            git(pin_repo.path(), &["add", "-A"]);
+            git(pin_repo.path(), &["commit", "-q", "-m", "pin commit"]);
+            let pin_head = git(pin_repo.path(), &["rev-parse", "HEAD"]);
+
+            // 3. Legacy unverified git package (no web-build.json)
+            let leg_repo = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(leg_repo.path().join("dist")).unwrap();
+            std::fs::write(leg_repo.path().join("dist/index.html"), "<html>legacy</html>").unwrap();
+            std::fs::write(leg_repo.path().join("mare-plugin.toml"), "name = \"leg-ui\"\n[web]\ndir = \"dist\"\n")
+                .unwrap();
+            git(leg_repo.path(), &["init", "-b", "main"]);
+            git(leg_repo.path(), &["add", "-A"]);
+            git(leg_repo.path(), &["commit", "-q", "-m", "legacy"]);
+
+            // 4. Local directory plugin WITHOUT git (must omit `dirty`!)
+            let local_cwd = tempfile::tempdir().unwrap();
+            let local_plugin = local_cwd.path().join(".mare/plugins/local-ui");
+            std::fs::create_dir_all(local_plugin.join("dist")).unwrap();
+            std::fs::write(local_plugin.join("dist/index.html"), "<html>local</html>").unwrap();
+            std::fs::write(
+                local_plugin.join("init.lua"),
+                "return { name = \"local-ui\", web = { dir = \"dist\" }, apply = function() end }\n",
+            )
+            .unwrap();
+
+            let cfg = json!({
+                "model": "faux/echo",
+                "plugins": {
+                    "permissions": { "enabled": false },
+                    "allow_insecure": true,
+                },
+                "packages": [
+                    { "name": "me/rel-ui", "url": rel_repo.path().to_string_lossy(), "version": "1.0.0" },
+                    { "name": "me/pin-ui", "url": pin_repo.path().to_string_lossy(), "commit": pin_head },
+                    { "name": "me/leg-ui", "url": leg_repo.path().to_string_lossy(), "branch": "main" },
+                ]
+            });
+            mare_plugin_manager::sync(&cfg, &mut |_| {}).unwrap();
+
+            let opts = HostOptions {
+                cwd: local_cwd.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: cfg.clone(),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager = mare_host::HostManager::new();
+            let _rt = manager.create_session(opts.clone()).await.unwrap();
+
+            let assets = manager.web().list_assets();
+            let by_plugin = |name: &str| -> J {
+                assets
+                    .iter()
+                    .find(|a| a["plugin"].as_str() == Some(name))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("missing asset for `{name}` in {assets:?}"))
+            };
+
+            let rel_a = by_plugin("me/rel-ui");
+            assert_eq!(rel_a["provenance_status"], "release_verified", "{rel_a}");
+            assert_eq!(rel_a["content_hash_status"], "matched", "{rel_a}");
+            assert_eq!(rel_a["commit"], rel_head, "{rel_a}");
+            assert_eq!(rel_a["locked_commit"], rel_head, "{rel_a}");
+            assert_eq!(rel_a["local"], false, "{rel_a}");
+            assert_eq!(rel_a["dirty"], false, "{rel_a}");
+            assert_eq!(rel_a["source_commit"], source_commit, "{rel_a}");
+            assert_eq!(rel_a["release_tag"], "v1.0.0", "{rel_a}");
+            assert!(rel_a["dist_digest"].as_str().is_some_and(|s| s.starts_with("sha256:")), "{rel_a}");
+            assert!(rel_a["asset_epoch"].as_str().is_some_and(|s| !s.is_empty()), "{rel_a}");
+
+            // Subplugin mare-plugin.toml inside installed git package must inherit package provenance, not local_dev.
+            let sub_a = by_plugin("sub-ui");
+            assert_eq!(sub_a["provenance_status"], "release_verified", "{sub_a}");
+            assert_eq!(sub_a["content_hash_status"], "matched", "{sub_a}");
+            assert_eq!(sub_a["commit"], rel_head, "{sub_a}");
+            assert_eq!(sub_a["locked_commit"], rel_head, "{sub_a}");
+            assert_eq!(sub_a["local"], false, "{sub_a}");
+            assert_eq!(sub_a["release_tag"], "v1.0.0", "{sub_a}");
+
+            let pin_a = by_plugin("me/pin-ui");
+            assert_eq!(pin_a["provenance_status"], "commit_pin", "{pin_a}");
+            assert_eq!(pin_a["content_hash_status"], "matched", "{pin_a}");
+            assert!(pin_a.get("release_tag").is_none(), "commit_pin must not invent release_tag: {pin_a}");
+
+            let leg_a = by_plugin("me/leg-ui");
+            assert_eq!(leg_a["provenance_status"], "unverified", "{leg_a}");
+            assert_eq!(leg_a["content_hash_status"], "matched", "{leg_a}");
+            assert!(leg_a.get("dist_digest").is_none());
+
+            let loc_a = by_plugin("local-ui");
+            assert_eq!(loc_a["provenance_status"], "local_dev", "{loc_a}");
+            assert_eq!(loc_a["local"], true, "{loc_a}");
+            assert_eq!(loc_a["content_hash_status"], "absent", "{loc_a}");
+            assert!(loc_a.get("dirty").is_none(), "local directory without git metadata must omit `dirty`: {loc_a}");
+
+            // Tamper with pin-ui's installed checkout dist/index.html -> web-build.json fails -> mismatch & refused!
+            let pin_checkout = mare_plugin_manager::checkout_dir(&pin_repo.path().to_string_lossy());
+            std::fs::write(pin_checkout.join("dist/index.html"), "<html>tampered</html>").unwrap();
+            let manager_tampered = mare_host::HostManager::new();
+            let _rt_t = manager_tampered.create_session(opts).await.unwrap();
+            let assets_t = manager_tampered.web().list_assets();
+            let pin_t = assets_t.iter().find(|a| a["plugin"].as_str() == Some("me/pin-ui")).unwrap();
+            assert_eq!(pin_t["provenance_status"], "mismatch", "{pin_t}");
+            assert!(pin_t.get("dist_digest").is_none(), "failed generation must not advertise dist_digest: {pin_t}");
+            assert!(
+                matches!(
+                    manager_tampered.web().resolve_asset("GET", "/packages/me-pin-ui/index.html"),
+                    mare_host::AssetResolve::NotFound
+                ),
+                "tampered generation must refuse serving files"
+            );
+
+            let _ = manager.shutdown_all().await;
+            let _ = manager_tampered.shutdown_all().await;
+            drop(guard);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn http_mime_etag_304_head_cache_control_reserved_namespace_and_non_loopback_tls() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let guard = HOST_LOCK.lock().await;
+            let dir = tempfile::tempdir().unwrap();
+            let plugin_dir = dir.path().join(".mare/plugins/media-ui");
+            let dist_dir = plugin_dir.join("dist");
+            std::fs::create_dir_all(dist_dir.join("panels")).unwrap();
+            std::fs::create_dir_all(dist_dir.join("assets")).unwrap();
+
+            std::fs::write(dist_dir.join("index.html"), "<html>fallback</html>").unwrap();
+            std::fs::write(dist_dir.join("panels/overview.html"), "<html>panel</html>").unwrap();
+            std::fs::write(dist_dir.join("assets/app.12345.js"), "console.log(1);").unwrap();
+            std::fs::write(dist_dir.join("assets/f.woff2"), b"woff2").unwrap();
+            std::fs::write(dist_dir.join("assets/f.woff"), b"woff").unwrap();
+            std::fs::write(dist_dir.join("assets/f.ttf"), b"ttf").unwrap();
+            std::fs::write(dist_dir.join("assets/f.otf"), b"otf").unwrap();
+            std::fs::write(dist_dir.join("assets/doc.pdf"), b"%PDF-1.4").unwrap();
+            std::fs::write(dist_dir.join("assets/v.webm"), b"webm").unwrap();
+            std::fs::write(dist_dir.join("assets/v.mp4"), b"mp4").unwrap();
+
+            let build_manifest_text = build_manifest_for_dir("media-ui", &dist_dir, None, None);
+            let bm_json: J = serde_json::from_str(&build_manifest_text).unwrap();
+            let dist_digest = bm_json["dist_digest"].as_str().unwrap().to_string();
+            let dist_hex = dist_digest.strip_prefix("sha256:").unwrap().to_string();
+            std::fs::write(plugin_dir.join("web-build.json"), build_manifest_text).unwrap();
+
+            std::fs::write(
+                plugin_dir.join("init.lua"),
+                r#"
+return {
+  name = "media-ui",
+  web = {
+    dir = "dist",
+    fallback = "index.html",
+    build_manifest = "web-build.json",
+    panels = {
+      {
+        panel_id = "overview",
+        title = "Media Overview",
+        slot = "sidebar",
+        entry = "panels/overview.html",
+      },
+    },
+  },
+  apply = function() end,
+}
+"#,
+            )
+            .unwrap();
+
+            let token = "test-web-http-parity-token-0123456789";
+            let opts = HostOptions {
+                cwd: dir.path().to_owned(),
+                mode: mare_plugin::Mode::Rpc,
+                config: json!({
+                    "model": "faux/echo",
+                    "plugins": { "permissions": { "enabled": false } },
+                    "webserver": {
+                        "enabled": true,
+                        "host": "127.0.0.1",
+                        "port": 0,
+                        "token": token,
+                    }
+                }),
+                load_init: false,
+                project_trusted: true,
+                args: json!({ "no_session": true }),
+                no_user_plugins: false,
+            };
+            let manager = mare_host::HostManager::new();
+            let rt = manager.create_session(opts.clone()).await.unwrap();
+            let sid = Rc::new(std::cell::RefCell::new(Some(rt.session_id.clone())));
+
+            // Reserved /_mare namespace must reject dynamic routes and asset prefixes
+            let bad_route = manager.web().register_route(
+                "GET",
+                "/_mare/assets/v1/hijack",
+                rt.host.instance_id,
+                sid.clone(),
+                None,
+                Rc::new(|_| {
+                    Box::pin(async {
+                        Ok(mare_host::WebRouteResponse {
+                            status: 200,
+                            headers: Default::default(),
+                            body: "hijack".into(),
+                        })
+                    })
+                }),
+            );
+            assert!(bad_route.is_err(), "register_route must reject /_mare/*");
+            let bad_prefix = manager.web().register_assets(mare_host::web_registry::RegisterAssetsArgs {
+                prefix: "/_mare/assets",
+                dir: &dist_dir,
+                root_guard: None,
+                index: None,
+                fallback: None,
+                host_id: rt.host.instance_id,
+                owner_session_id: sid.clone(),
+                plugin: None,
+                declarative: false,
+            });
+            assert!(bad_prefix.is_err(), "register_assets must reject /_mare/*");
+
+            // Even if a root mount `/` with fallback exists, /_mare/assets/v1/missing must never hit fallback
+            let _root_mount = manager
+                .web()
+                .register_assets(mare_host::web_registry::RegisterAssetsArgs {
+                    prefix: "/",
+                    dir: &dist_dir,
+                    root_guard: None,
+                    index: Some("index.html"),
+                    fallback: Some("index.html"),
+                    host_id: rt.host.instance_id,
+                    owner_session_id: sid,
+                    plugin: None,
+                    declarative: false,
+                })
+                .unwrap();
+
+            let rpc = RpcRuntime::new(manager.clone(), opts, rt.host.clone(), Some(rt.session_id.clone()), false);
+            let cfg = rt.host.config();
+            let mut srv = start_host_webserver(&rpc, &cfg, None).await.unwrap();
+            let addr = srv.addr;
+
+            // 1. All 7 new MIME types + nosniff + immutable under /_mare/assets/v1/<dist-hex>/
+            for (rel, expected_mime) in [
+                ("assets/f.woff2", "font/woff2"),
+                ("assets/f.woff", "font/woff"),
+                ("assets/f.ttf", "font/ttf"),
+                ("assets/f.otf", "font/otf"),
+                ("assets/doc.pdf", "application/pdf"),
+                ("assets/v.webm", "video/webm"),
+                ("assets/v.mp4", "video/mp4"),
+            ] {
+                let path = format!("/_mare/assets/v1/{dist_hex}/{rel}");
+                let res = raw_http(
+                    addr,
+                    &format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"),
+                )
+                .await;
+                let (head, _) = split_http_head_body(&res);
+                assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+                assert_eq!(header_value(&head, "content-type").as_deref(), Some(expected_mime), "{path}");
+                assert_eq!(header_value(&head, "x-content-type-options").as_deref(), Some("nosniff"));
+                assert_eq!(
+                    header_value(&head, "cache-control").as_deref(),
+                    Some("private, max-age=31536000, immutable")
+                );
+                assert_eq!(header_value(&head, "mare-dist-digest").as_deref(), Some(dist_digest.as_str()));
+            }
+
+            // 2. HTML / panel entry under /_mare/assets/v1/<dist-hex>/ MUST send Cache-Control: no-store
+            let panel_immut = raw_http(
+                addr,
+                &format!(
+                    "GET /_mare/assets/v1/{dist_hex}/panels/overview.html HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (panel_head, _) = split_http_head_body(&panel_immut);
+            assert!(panel_head.starts_with("HTTP/1.1 200"), "{panel_head}");
+            assert_eq!(header_value(&panel_head, "cache-control").as_deref(), Some("no-store"));
+
+            // 3. Mutable non-HTML URL (even with hash-like filename and ?v=1) sends private, no-cache
+            let mut_js = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js?v=1 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (mut_head, mut_body) = split_http_head_body(&mut_js);
+            assert!(mut_head.starts_with("HTTP/1.1 200"), "{mut_head}");
+            assert_eq!(header_value(&mut_head, "cache-control").as_deref(), Some("private, no-cache"));
+            assert_eq!(mut_body, "console.log(1);");
+            let js_etag = header_value(&mut_head, "etag").expect("ETag present");
+            assert!(js_etag.starts_with("\"sha256-") && js_etag.ends_with('"'), "{js_etag}");
+
+            // 4. HEAD exact parity with GET
+            let head_js = raw_http(
+                addr,
+                &format!(
+                    "HEAD /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (head_head, head_body) = split_http_head_body(&head_js);
+            assert!(head_head.starts_with("HTTP/1.1 200"), "{head_head}");
+            assert!(head_body.is_empty(), "HEAD body must be empty");
+            assert_eq!(header_value(&head_head, "etag").as_deref(), Some(js_etag.as_str()));
+            assert_eq!(header_value(&head_head, "content-type"), header_value(&mut_head, "content-type"));
+            assert_eq!(header_value(&head_head, "content-length"), header_value(&mut_head, "content-length"));
+            assert_eq!(header_value(&head_head, "cache-control"), header_value(&mut_head, "cache-control"));
+            assert_eq!(header_value(&head_head, "mare-dist-digest"), header_value(&mut_head, "mare-dist-digest"));
+
+            // 5. Post-auth If-None-Match -> 304; unauthenticated If-None-Match -> 401 (NEVER 304!)
+            let cond_hit = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: {js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (cond_head, cond_body) = split_http_head_body(&cond_hit);
+            assert!(cond_head.starts_with("HTTP/1.1 304"), "{cond_head}");
+            assert!(cond_body.is_empty(), "304 must have empty body");
+            assert_eq!(header_value(&cond_head, "etag").as_deref(), Some(js_etag.as_str()));
+            assert_eq!(header_value(&cond_head, "cache-control").as_deref(), Some("private, no-cache"));
+
+            // HEAD with matching ETag -> 304; RFC 9110 weak comparison matches W/ with same opaque tag (-> 304),
+            // wildcard `*` (-> 304), quote-aware multi-tag lists, while lowercase `w/` or mismatched tags return 200.
+            let head_cond = raw_http(
+                addr,
+                &format!(
+                    "HEAD /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: {js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(head_cond.starts_with("HTTP/1.1 304"), "{head_cond}");
+
+            let weak_etag_req = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: W/{js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (weak_head, weak_body) = split_http_head_body(&weak_etag_req);
+            assert!(weak_head.starts_with("HTTP/1.1 304"), "RFC 9110 weak comparison must return 304: {weak_head}");
+            assert!(weak_body.is_empty(), "304 must have empty body");
+
+            let wildcard_etag_req = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(wildcard_etag_req.starts_with("HTTP/1.1 304"), "wildcard If-None-Match must 304: {wildcard_etag_req}");
+
+            let quoted_comma_miss = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: \"a,b\"\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(quoted_comma_miss.starts_with("HTTP/1.1 200"), "{quoted_comma_miss}");
+
+            let quoted_comma_multi_hit = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: \"a,b\", {js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(quoted_comma_multi_hit.starts_with("HTTP/1.1 304"), "{quoted_comma_multi_hit}");
+
+            let multi_weak_req = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: \"other-tag\", W/{js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(multi_weak_req.starts_with("HTTP/1.1 304"), "{multi_weak_req}");
+
+            let lowercase_weak_req = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: w/{js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (lc_head, lc_body) = split_http_head_body(&lowercase_weak_req);
+            assert!(lc_head.starts_with("HTTP/1.1 200"), "lowercase w/ is invalid per RFC 9110: {lc_head}");
+            assert_eq!(lc_body, "console.log(1);");
+
+            let unauth_weak = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nIf-None-Match: W/{js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(unauth_weak.starts_with("HTTP/1.1 401"), "auth must precede weak If-None-Match: {unauth_weak}");
+
+            let mismatch_etag_req = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nIf-None-Match: \"sha256-0000\"\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(mismatch_etag_req.starts_with("HTTP/1.1 200"), "{mismatch_etag_req}");
+
+            // Invalid decoded paths on mutable prefix (`.`, `//`, `:`, control char) return 400.
+            for bad_asset_path in [
+                "/plugins/media-ui/./index.html",
+                "/plugins/media-ui/assets//app.12345.js",
+                "/plugins/media-ui/foo:bar",
+                "/plugins/media-ui/foo%0abar",
+            ] {
+                let bad_resp = raw_http(
+                    addr,
+                    &format!(
+                        "GET {bad_asset_path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert!(bad_resp.starts_with("HTTP/1.1 400"), "{bad_asset_path}: {bad_resp}");
+            }
+
+            let unauth_cond = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nIf-None-Match: {js_etag}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                unauth_cond.starts_with("HTTP/1.1 401"),
+                "unauthenticated If-None-Match must 401, not 304: {unauth_cond}"
+            );
+
+            // 6. SPA fallback HTML & 303 auth redirect MUST send Cache-Control: no-store
+            let spa_fb = raw_http(
+                addr,
+                &format!(
+                    "GET /plugins/media-ui/dashboard/tab HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let (spa_head, spa_body) = split_http_head_body(&spa_fb);
+            assert!(spa_head.starts_with("HTTP/1.1 200"), "{spa_head}");
+            assert_eq!(spa_body, "<html>fallback</html>");
+            assert_eq!(header_value(&spa_head, "cache-control").as_deref(), Some("no-store"));
+
+            let redir_303 = raw_http(
+                addr,
+                &format!("GET /plugins/media-ui/index.html?token={token} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            let (r303_head, _) = split_http_head_body(&redir_303);
+            assert!(r303_head.starts_with("HTTP/1.1 303"), "{r303_head}");
+            assert_eq!(header_value(&r303_head, "cache-control").as_deref(), Some("no-store"));
+
+            // 7. Missing path under /_mare/assets/v1/ never falls back to `/` SPA fallback
+            let missing_immut = raw_http(
+                addr,
+                &format!(
+                    "GET /_mare/assets/v1/{dist_hex}/missing HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(missing_immut.starts_with("HTTP/1.1 404"), "{missing_immut}");
+
+            // 8. Non-loopback plain HTTP refuses panel entries (403), while non-loopback TLS allows them (200)
+            let remote_bind: SocketAddr = "192.0.2.10:8443".parse().unwrap();
+            let remote_peer: SocketAddr = "192.0.2.99:54321".parse().unwrap();
+
+            let plain_panel_req = format!(
+                "GET /plugins/media-ui/panels/overview.html HTTP/1.1\r\nHost: {remote_bind}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            let plain_panel_resp = duplex_http_request(
+                rpc.clone(),
+                token,
+                remote_bind,
+                remote_peer,
+                false,
+                false,
+                &plain_panel_req,
+            )
+            .await;
+            assert!(
+                plain_panel_resp.starts_with("HTTP/1.1 403"),
+                "plain-HTTP non-loopback listener must refuse panel entry: {plain_panel_resp}"
+            );
+
+            let plain_immut_panel_req = format!(
+                "GET /_mare/assets/v1/{dist_hex}/panels/overview.html HTTP/1.1\r\nHost: {remote_bind}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            let plain_immut_panel_resp = duplex_http_request(
+                rpc.clone(),
+                token,
+                remote_bind,
+                remote_peer,
+                false,
+                false,
+                &plain_immut_panel_req,
+            )
+            .await;
+            assert!(
+                plain_immut_panel_resp.starts_with("HTTP/1.1 403"),
+                "plain-HTTP non-loopback listener must refuse immutable panel entry URL too: {plain_immut_panel_resp}"
+            );
+
+            let tls_panel_resp = duplex_http_request(
+                rpc.clone(),
+                token,
+                remote_bind,
+                remote_peer,
+                false,
+                true,
+                &plain_panel_req,
+            )
+            .await;
+            assert!(
+                tls_panel_resp.starts_with("HTTP/1.1 200"),
+                "non-loopback TLS listener must allow panel entry: {tls_panel_resp}"
+            );
+
+            // 9. Mid-read reload/eviction guard via `before_next_asset_read` on immutable `/_mare/assets/v1/`:
+            //    if asset_epoch / dist_digest changes while resolve is in flight, return 404 (never stale bytes).
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            crate::web::before_next_asset_read(move || {
+                let _ = entered_tx.send(());
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            let immut_race_req = format!(
+                "GET /_mare/assets/v1/{dist_hex}/assets/app.12345.js HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            );
+            let race_fut = tokio::task::spawn_local(async move { raw_http(addr, &immut_race_req).await });
+            tokio::time::timeout(Duration::from_secs(3), entered_rx).await.unwrap().unwrap();
+            // Evict the old dist_digest by changing index.html + rewriting web-build.json and syncing plugins again.
+            std::fs::write(dist_dir.join("index.html"), "<html>reloaded</html>").unwrap();
+            let updated_manifest = build_manifest_for_dir("media-ui", &dist_dir, None, None);
+            std::fs::write(plugin_dir.join("web-build.json"), updated_manifest).unwrap();
+            rt.host.sync_web_assets();
+            release_tx.send(()).unwrap();
+            let raced_immut = tokio::time::timeout(Duration::from_secs(3), race_fut).await.unwrap().unwrap();
+            assert!(
+                raced_immut.starts_with("HTTP/1.1 404"),
+                "mid-read epoch/digest eviction must return 404, got: {raced_immut}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(3), srv.shutdown()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), rpc.manager.shutdown_all()).await.unwrap();
             drop(guard);
         })
         .await;

@@ -10,7 +10,7 @@ function mare.webserver.get() end
 ---@return { route_id: string, method: string, path: string, owner_session_id?: string, plugin?: string }[]
 function mare.webserver.list_routes() end
 
----@return { asset_id: string, prefix: string, dir: string, plugin?: string, index?: string, fallback?: string }[]
+---@return mare.WebAssetInfo[]
 function mare.webserver.list_assets() end
 
 ---@param owner_name string|nil

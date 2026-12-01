@@ -34,6 +34,9 @@ fn webserver_contract_exists_with_api_unification_shapes() {
     for name in ["get", "list_routes", "list_assets", "register_route", "register_assets"] {
         assert!(ws.methods.contains_key(name), "webserver.{name} missing from contract");
     }
+    for err_name in ["panel_conflict", "stale_mount"] {
+        assert!(ws.errors.contains_key(err_name), "webserver error `{err_name}` missing from contract");
+    }
     assert_eq!(ws.methods["get"].access, mare_kernel::contracts::Access::Peer);
     assert_eq!(ws.methods["list_routes"].access, mare_kernel::contracts::Access::Peer);
     assert_eq!(ws.methods["list_assets"].access, mare_kernel::contracts::Access::Peer);
@@ -856,4 +859,295 @@ async fn web_url_rejects_forged_records_cleans_stale_state_refuses_static_cwd_fa
         static_stderr_text.contains("static"),
         "mare web url stderr must explain static token source: {static_stderr_text}"
     );
+    assert!(
+        !static_stderr_text.contains(static_secret),
+        "mare web url stderr must not leak static secret: {static_stderr_text}"
+    );
+}
+
+/// Consumes `mare web url` stdout over HTTP to verify `?token=` -> `303` (`Cache-Control: no-store`,
+/// `HttpOnly; SameSite=Strict` cookie) -> authenticated asset fetch, and verifies `plugins.list`
+/// projects `manifest.web` (`build_manifest`, `panels`) via real RPC.
+#[tokio::test]
+async fn web_url_cli_parity_cookie_exchange_and_manifest_web_projection() {
+    let env = TestEnv::new().await;
+    let pkg_dir = env.work.path().join(".mare/plugins/panel-cli");
+    std::fs::create_dir_all(pkg_dir.join("dist/panels")).unwrap();
+    std::fs::write(pkg_dir.join("dist/index.html"), "<html>cli-ok</html>").unwrap();
+    std::fs::write(pkg_dir.join("dist/panels/overview.html"), "<html>overview</html>").unwrap();
+    std::fs::write(
+        pkg_dir.join("init.lua"),
+        r#"
+return {
+  name = "panel-cli",
+  web = {
+    dir = "dist",
+    prefix = "/ui",
+    panels = {
+      {
+        panel_id = "overview",
+        title = "CLI Overview",
+        slot = "sidebar",
+        entry = "panels/overview.html",
+      },
+    },
+  },
+  apply = function(_ctx) end,
+}
+"#,
+    )
+    .unwrap();
+
+    // Also add a local package with mare-plugin.toml `[web]` + `[[web.panels]]` and verified `web-build.json`
+    // to verify `plugins.list` projection and `webserver.list_assets`.
+    let local_pkg = env.work.path().join("local-web-pkg");
+    std::fs::create_dir_all(local_pkg.join("dist/panels")).unwrap();
+    let pkg_index = b"<html>pkg</html>";
+    let pkg_panel = b"<html>pkg-panel</html>";
+    std::fs::write(local_pkg.join("dist/index.html"), pkg_index).unwrap();
+    std::fs::write(local_pkg.join("dist/panels/overview.html"), pkg_panel).unwrap();
+    let idx_raw: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(pkg_index).into()
+    };
+    let panel_raw: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(pkg_panel).into()
+    };
+    let local_dist_digest = mare_host::web_assets::compute_dist_digest([
+        ("index.html", pkg_index.len() as u64, &idx_raw),
+        ("panels/overview.html", pkg_panel.len() as u64, &panel_raw),
+    ]);
+    let local_dist_hex = local_dist_digest.strip_prefix("sha256:").unwrap().to_string();
+    std::fs::write(
+        local_pkg.join("web-build.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 1,
+            "plugin": "local-web-pkg",
+            "dist_digest": local_dist_digest,
+            "files": [
+                {
+                    "path": "index.html",
+                    "size": pkg_index.len(),
+                    "sha256": format!("sha256:{}", hex::encode(idx_raw)),
+                },
+                {
+                    "path": "panels/overview.html",
+                    "size": pkg_panel.len(),
+                    "sha256": format!("sha256:{}", hex::encode(panel_raw)),
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        local_pkg.join("mare-plugin.toml"),
+        r#"
+name = "local-web-pkg"
+[web]
+dir = "dist"
+build_manifest = "web-build.json"
+[[web.panels]]
+panel_id = "overview"
+title = "Package Overview"
+slot = "sidebar"
+entry = "panels/overview.html"
+scope = "session"
+requires_services = [{ service = "usage", methods = ["get"] }]
+order = 10
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(env.home.path().join("config")).unwrap();
+    std::fs::write(
+        env.home.path().join("config/init.lua"),
+        format!("mare.plugins.add {{ {{ 'local-web-pkg', dir = {:?} }} }}\n", local_pkg.to_string_lossy()),
+    )
+    .unwrap();
+
+    let mut command = mare_cmd();
+    command
+        .env("MARE_HOME", env.home.path())
+        .env("MARE_SANDBOX_BACKEND", "none")
+        .args([
+            "--rpc",
+            "--trust",
+            "--no-session",
+            "--model",
+            "faux/echo",
+            "--web-listen",
+            "127.0.0.1:0",
+            "--set",
+            r#"webserver.accept_partial=["fs_host_protect"]"#,
+        ])
+        .current_dir(&env.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ChildGroup::spawn(&mut command).unwrap();
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut startup = String::new();
+        let found = loop {
+            let mut line = String::new();
+            match stderr.read_line(&mut line) {
+                Ok(0) => break Err(startup),
+                Err(e) => break Err(format!("{startup}\n{e}")),
+                Ok(_) => {
+                    assert!(!line.contains("?token="), "startup stderr must never leak ?token=: {line}");
+                    if line.contains("auth:") {
+                        break Ok(startup);
+                    }
+                    startup.push_str(&line);
+                }
+            }
+        };
+        let _ = ready_tx.send(found);
+        let mut line = String::new();
+        while stderr.read_line(&mut line).unwrap_or(0) > 0 {
+            line.clear();
+        }
+    });
+    let _stdout = child.0.stdout.take();
+    tokio::time::timeout(Duration::from_secs(15), ready_rx)
+        .await
+        .expect("timed out waiting for webserver banner")
+        .unwrap()
+        .unwrap();
+
+    // 1. Run `mare web url`: stdout gives http://127.0.0.1:<port>/?token=<tok>, stderr is empty, exit 0.
+    let url_cmd = mare_cmd()
+        .env("MARE_HOME", env.home.path())
+        .args(["web", "url"])
+        .current_dir(&env.cwd)
+        .stdin(Stdio::null())
+        .run_output();
+    let url_stdout = String::from_utf8_lossy(&url_cmd.stdout);
+    let url_stderr = String::from_utf8_lossy(&url_cmd.stderr);
+    assert!(url_cmd.status.success(), "mare web url failed: {url_stderr}");
+    assert!(url_stderr.trim().is_empty(), "unexpected stderr on success: {url_stderr}");
+    let login_url = url_stdout.lines().next().expect("login URL line").trim().to_string();
+    let parsed = url::Url::parse(&login_url).unwrap();
+    let host_port = format!("{}:{}", parsed.host_str().unwrap(), parsed.port().unwrap());
+    let addr: std::net::SocketAddr = host_port.parse().unwrap();
+    let token = parsed.query_pairs().find(|(k, _)| k == "token").unwrap().1.into_owned();
+
+    // 2. Consume exact CLI stdout `?token=` path -> 303 with Cache-Control: no-store & HttpOnly; SameSite=Strict cookie.
+    let req_target = format!("{}?{}", parsed.path(), parsed.query().unwrap());
+    let login_resp =
+        raw_http_request(addr, &format!("GET {req_target} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"))
+            .await;
+    assert!(login_resp.starts_with("HTTP/1.1 303"), "expected 303 from CLI login URL: {login_resp}");
+    assert!(
+        login_resp.to_ascii_lowercase().contains("cache-control: no-store"),
+        "303 login redirect must include Cache-Control: no-store: {login_resp}"
+    );
+    let cookie_pair = login_resp
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("set-cookie").then(|| v.trim().split(';').next().unwrap().to_string())
+        })
+        .expect("Set-Cookie header on 303");
+
+    // 3. Use exchanged cookie to fetch static panel HTML asset (no ?token= needed), plus immutable `/_mare/assets/v1/`,
+    //    and verify protocol-relative `//evil.example/?token=` returns 400 (no open redirect).
+    let asset_resp = raw_http_request(
+        addr,
+        &format!("GET /ui/panels/overview.html HTTP/1.1\r\nHost: {host_port}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(asset_resp.starts_with("HTTP/1.1 200"), "cookie-auth panel fetch failed: {asset_resp}");
+    assert!(asset_resp.contains("<html>overview</html>"), "{asset_resp}");
+
+    let immut_resp = raw_http_request(
+        addr,
+        &format!(
+            "GET /_mare/assets/v1/{local_dist_hex}/panels/overview.html HTTP/1.1\r\nHost: {host_port}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(immut_resp.starts_with("HTTP/1.1 200"), "immutable panel fetch failed: {immut_resp}");
+    assert!(immut_resp.contains("<html>pkg-panel</html>"), "{immut_resp}");
+    assert!(
+        immut_resp.to_ascii_lowercase().contains(&format!("mare-dist-digest: {local_dist_digest}")),
+        "missing Mare-Dist-Digest: {immut_resp}"
+    );
+    assert!(
+        immut_resp.to_ascii_lowercase().contains("cache-control: no-store"),
+        "immutable panel entry must set Cache-Control: no-store: {immut_resp}"
+    );
+
+    let bad_redir = raw_http_request(
+        addr,
+        &format!("GET //evil.example/?token={token} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(bad_redir.starts_with("HTTP/1.1 400"), "protocol-relative redirect must return 400: {bad_redir}");
+    assert!(!bad_redir.to_ascii_lowercase().contains("\nlocation:"), "400 must not emit Location: {bad_redir}");
+
+    // 4. Connect WS RPC -> initialize -> check `plugins.list` manifest.web projection, `webserver.get`, and `webserver.list_assets`.
+    let ws_url = format!("ws://{host_port}/rpc?token={token}");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws.send(Message::Text(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocol_version": mare_protocol::PROTOCOL_VERSION, "capabilities": {} } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    ws.send(Message::Text(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "plugins.list", "params": {} }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let plist_msg: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let pkgs = plist_msg["result"]["data"].as_array().unwrap();
+    let local_row = pkgs.iter().find(|p| p["name"] == "local-web-pkg").expect("local-web-pkg in plugins.list");
+    assert_eq!(local_row["manifest"]["web"]["build_manifest"], "web-build.json");
+    assert_eq!(local_row["manifest"]["web"]["panels"][0]["panel_id"], "overview");
+    assert_eq!(local_row["manifest"]["web"]["panels"][0]["requires_services"][0]["service"], "usage");
+    assert_eq!(local_row["manifest"]["web"]["panels"][0]["requires_services"][0]["methods"], json!(["get"]));
+
+    ws.send(Message::Text(
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "webserver.get", "params": {} }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let ws_get: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    assert!(!ws_get["result"].to_string().contains(&token), "webserver.get must never expose token: {ws_get}");
+
+    ws.send(Message::Text(
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "webserver.list_assets", "params": {} }).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let assets_msg: Value = serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+    let asset_rows = assets_msg["result"]["data"].as_array().expect("webserver.list_assets data array");
+    let local_asset =
+        asset_rows.iter().find(|row| row["plugin"] == "local-web-pkg").expect("local-web-pkg in webserver.list_assets");
+    assert_eq!(local_asset["prefix"], "/packages/local-web-pkg");
+    assert_eq!(local_asset["index"], "index.html");
+    assert_eq!(local_asset["dist_digest"], local_dist_digest);
+    assert_eq!(local_asset["provenance_status"], "local_dev");
+    assert_eq!(local_asset["content_hash_status"], "absent");
+    assert_eq!(local_asset["local"], true);
+    assert!(
+        local_asset["asset_epoch"].as_str().is_some_and(|s| !s.is_empty()),
+        "asset_epoch must be populated: {local_asset}"
+    );
+    assert!(local_asset["integrity_error"].is_null(), "unexpected integrity_error: {local_asset}");
+
+    drop(ws);
+    drop(_stdout);
+    drop(child.0.stdin.take());
+    let _ = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::task::spawn_blocking(move || child.wait_timeout(Duration::from_secs(10))),
+    )
+    .await;
 }

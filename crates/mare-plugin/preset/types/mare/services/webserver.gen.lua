@@ -10,7 +10,7 @@ local M = {}
 function M:get() end
 
 --- Registered static asset mounts on the host webserver.
----@return {data: {asset_id: string, dir: string, fallback?: string, index?: string, plugin?: string, prefix: string}[]}
+---@return {data: mare.WebAssetInfo[]}
 function M:list_assets() end
 
 --- Registered HTTP routes on the host webserver.
