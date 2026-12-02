@@ -46,7 +46,8 @@ pub use dispatch::service_rpc::{
 pub use dispatch::tap::{
     CursorRecord, EVENT_MAX_BYTES, EventCursor, EventLog, EventLogLimits, HeadlessCursor, HeadlessEvent,
     HeadlessFilter, HeadlessRecord, HeadlessSelection, HeadlessTapHandle, ReliableFilter, SESSION_LOG_CAPACITY,
-    SESSION_LOG_MAX_BYTES, SubscribeCursorOutcome, TAP_BLOCK_LIMIT, TapEvent, strip_event_envelope,
+    SESSION_LOG_MAX_BYTES, SubscribeCursorOutcome, TAP_BLOCK_LIMIT, TapEvent, TapWireEvent, WireCursorRecord,
+    strip_event_envelope,
 };
 pub use dispatch::timing::{SLOW_CALLBACK, timed};
 pub use lua_env::cordis_host::test_ctx;
@@ -164,6 +165,33 @@ struct State {
     event_codecs: HashMap<String, Arc<dyn dispatch::runtime_fields::EventCodec>>,
 }
 
+#[derive(Default)]
+struct ActiveSeq {
+    next: AtomicU64,
+    active: AtomicU64,
+}
+
+impl ActiveSeq {
+    fn begin(&self) -> u64 {
+        let seq = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.active.store(seq, std::sync::atomic::Ordering::SeqCst);
+        seq
+    }
+
+    fn end(&self, seq: u64) {
+        let _ = self.active.compare_exchange(
+            seq,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn active(&self) -> u64 {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub struct KernelInner {
     id: u64,
     /// Image-resolver namespace scope (`0` for primary host, unique non-zero for isolated test hosts).
@@ -179,6 +207,9 @@ pub struct KernelInner {
     /// number of reloads in progress: tool calls wait until it drops to 0
     reloading: tokio::sync::watch::Sender<u32>,
     reload_gate: Arc<tokio::sync::Mutex<()>>,
+    options_write_gate: Arc<tokio::sync::Mutex<()>>,
+    options_batch: ActiveSeq,
+    config_txn: ActiveSeq,
     reload_generation: AtomicU64,
     policy_epoch: AtomicU64,
     measure_apply: std::sync::atomic::AtomicBool,
@@ -211,6 +242,9 @@ impl Kernel {
             baselines: Mutex::new(Default::default()),
             reloading: tokio::sync::watch::channel(0).0,
             reload_gate: Arc::new(tokio::sync::Mutex::new(())),
+            options_write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            options_batch: ActiveSeq::default(),
+            config_txn: ActiveSeq::default(),
             reload_generation: AtomicU64::new(0),
             policy_epoch: AtomicU64::new(0),
             measure_apply: std::sync::atomic::AtomicBool::new(mare_shared::profile::startup_profile_enabled()),
@@ -252,6 +286,9 @@ impl Kernel {
             baselines: Mutex::new(Default::default()),
             reloading: tokio::sync::watch::channel(0).0,
             reload_gate: Arc::new(tokio::sync::Mutex::new(())),
+            options_write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            options_batch: ActiveSeq::default(),
+            config_txn: ActiveSeq::default(),
             reload_generation: AtomicU64::new(0),
             policy_epoch: AtomicU64::new(0),
             measure_apply: std::sync::atomic::AtomicBool::new(false),
@@ -340,6 +377,34 @@ impl Kernel {
 
     pub fn shared_config(&self) -> Arc<Mutex<serde_json::Value>> {
         self.0.config.clone()
+    }
+
+    pub fn options_write_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.0.options_write_gate)
+    }
+
+    pub fn begin_options_batch(&self) -> u64 {
+        self.0.options_batch.begin()
+    }
+
+    pub fn end_options_batch(&self, seq: u64) {
+        self.0.options_batch.end(seq);
+    }
+
+    pub fn active_options_batch(&self) -> u64 {
+        self.0.options_batch.active()
+    }
+
+    pub fn begin_config_txn(&self) -> u64 {
+        self.0.config_txn.begin()
+    }
+
+    pub fn end_config_txn(&self, seq: u64) {
+        self.0.config_txn.end(seq);
+    }
+
+    pub fn active_config_txn(&self) -> u64 {
+        self.0.config_txn.active()
     }
 
     pub(crate) fn measure_apply_enabled(&self) -> bool {

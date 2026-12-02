@@ -590,50 +590,52 @@ mare.options = mare.options
 		watchdog_ms = {
 			invocation_only = true,
 			invocation_note = "the watchdog starts before init.lua",
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 10000,
 			desc = "per-callback limit for Lua that never yields (ms). CLI/env only: --set watchdog_ms=… or MARE_WATCHDOG_MS (the watchdog starts before init.lua, so a value written in init.lua has no effect)",
 		},
 		lua_memory_mb = {
 			invocation_only = true,
 			invocation_note = "the VM memory limit is applied before init.lua",
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 512,
 			desc = "Lua VM memory limit in MiB (0 disables the limit). CLI/env only: --set lua_memory_mb=… or MARE_LUA_MEMORY_MB (the VM memory limit is applied before init.lua, so a value written in init.lua has no effect)",
 		},
 		policy_timeout_ms = {
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 30000,
 			desc = "default timeout for policy/rewrite listeners without explicit timeout_ms (ms)",
 		},
 		shutdown_grace_ms = {
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 4000,
 			desc = "grace period (ms) for cooperative tasks during host shutdown before process-tree termination",
 		},
 		stall_ms = {
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 10000,
 			desc = "a plugin still loading, unloading or waiting for a service after this many ms is reported (/plugins tree, `mare plugin tree --json`, the log, a notice); never aborted; 0 turns it off",
 		},
 		slow_callback_ms = {
 			type = "number",
+			min = 0,
 			default = 1000,
 			desc = "Lua callback busy-time threshold in ms for slow-callback warnings (default 1000 ms; /profile aggregates callbacks over 2 ms)",
 		},
 		slow_callback_record_ms = {
 			type = "number",
+			min = 0,
 			default = 1000,
 			desc = "Lua callback busy-time threshold in ms above which individual slow callbacks are recorded in /profile",
 		},
 		slow_callback_table_rows = {
-			type = "number",
-			luals_type = "integer",
+			type = "integer",
+			min = 0,
 			default = 100,
 			desc = "maximum number of (plugin, event) rows shown in the /profile callback timing table",
 		},
@@ -996,6 +998,20 @@ local function sources_at(path)
 	return out
 end
 
+local function bump_write_seq(key)
+	state.write_seq = state.write_seq or {}
+	state.write_seq[key] = (state.write_seq[key] or 0) + 1
+end
+
+local function bump_manager_write_seqs()
+	local mgr_defaults = mare.options and mare.options.plugins and mare.options.plugins.default
+	if type(mgr_defaults) == "table" then
+		for mk in pairs(mgr_defaults) do
+			bump_write_seq("plugins." .. tostring(mk))
+		end
+	end
+end
+
 --- mare.config_clear(path): clear one layer's override (`nil` cannot say
 --- "clear"). In a config file: the value at `path` (any depth) and its sources go, so the default or
 --- a later layer applies. At runtime: the runtime write of an option (`name` or
@@ -1033,6 +1049,10 @@ function mare.config_clear(path)
 		return -- nothing was written at runtime
 	end
 	state.runtime_base[path] = nil
+	bump_write_seq(path)
+	if path == "plugins" then
+		bump_manager_write_seqs()
+	end
 	if base.existed then
 		C[path] = deepcopy(base.value)
 	else
@@ -1213,7 +1233,20 @@ option_proxy = function(name, path)
 			for _, seg in ipairs(path) do
 				key = key .. "." .. tostring(seg)
 			end
-			record(key .. "." .. tostring(k), state.layer_runtime or nil, where())
+			local full_key = key .. "." .. tostring(k)
+			record(full_key, state.layer_runtime or nil, where())
+			bump_write_seq(full_key)
+			bump_write_seq(name)
+			if
+				name == "plugins"
+				and #path >= 1
+				and mare.options
+				and mare.options.plugins
+				and type(mare.options.plugins.default) == "table"
+				and mare.options.plugins.default[path[1]] ~= nil
+			then
+				bump_write_seq("plugins." .. tostring(path[1]))
+			end
 			if state.option_changed then
 				state.option_changed(name, C[name])
 			end
@@ -1264,6 +1297,10 @@ mare.o = setmetatable({}, {
 		end
 		C[name] = sanitized
 		record(name, state.layer_runtime or nil, where())
+		bump_write_seq(name)
+		if name == "plugins" then
+			bump_manager_write_seqs()
+		end
 		if state.option_changed then
 			state.option_changed(name, sanitized)
 		end
