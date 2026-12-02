@@ -497,7 +497,8 @@ return function(D)
 			opened, f = true, S.file
 		else
 			-- `existing`: a missing path never creates a new headerless session.
-			opened, f = pcall(mare.store.open, path, { existing = true, defer_activation = true })
+			local open_fn = coroutine.isyieldable() and mare.store.open_async or mare.store.open
+			opened, f = pcall(open_fn, path, { existing = true, defer_activation = true })
 			if opened then
 				path = f:path()
 				lease.target = f
@@ -936,7 +937,8 @@ return function(D)
 				end
 				applied_pol = pol_or_err
 				S.sandbox_mode = applied_pol or { level = "danger-full-access" }
-			end
+			end,
+			{ persist_if_open = true, sync_if_open = true }
 		)
 		if not ok then
 			error("session write failed: " .. tostring(err), 0)
@@ -1107,7 +1109,9 @@ return function(D)
 				mare.g["session.workspace_dirs"] = table.copy(next_extra)
 			end, {
 				persist = S.file ~= nil,
+				persist_if_open = true,
 				sync = S.file ~= nil,
+				sync_if_open = true,
 				allow_readonly = true,
 			})
 			if not ok then
@@ -1140,7 +1144,11 @@ return function(D)
 			end
 			local ok, err = add(
 				{ type = "model", model = ev.model.ref, effort = effort, at_entry_id = S.leaf or false },
-				S.file ~= nil
+				S.file ~= nil,
+				nil,
+				nil,
+				nil,
+				{ persist_if_open = true }
 			)
 			if not ok then
 				-- not fatal (the next resume picks the default model), but never silent
