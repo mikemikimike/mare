@@ -152,12 +152,15 @@ return function(D)
 
 	--- Reconstruct `(text, set_editor_opts)` from a prompt entry, hydrating any on-disk
 	--- image attachments and restoring `[Image #N]` markers so editing preserves images.
+	---@return string, {keep_draft?: boolean, prepend?: boolean, images?: table[], image_markers?: {text:string,offset:integer}[]}
 	local function build_editor_prompt(e)
 		if type(e) == "table" and S.path and D.store and D.store.hydrate then
 			D.store.hydrate(e, S.path)
 		end
 		local m = type(e) == "table" and e.message or e
-		local text, images = "", {}
+		local text = ""
+		---@type table[]
+		local images = {}
 		if type(m) == "table" then
 			if type(m.content) == "string" then
 				text = m.content
@@ -180,6 +183,7 @@ return function(D)
 				text = table.concat(text_parts, "\n")
 			end
 		end
+		---@type {keep_draft?: boolean, prepend?: boolean, images?: table[], image_markers?: {text:string,offset:integer}[]}
 		local opts = { keep_draft = true }
 		if #images > 0 then
 			opts.images = images
@@ -187,7 +191,9 @@ return function(D)
 				or (type(m) == "table" and type(m._image_markers) == "table" and m._image_markers)
 				or nil
 			if saved and #saved > 0 then
-				local markers, cursor = {}, 0
+				---@type {text:string,offset:integer}[]
+				local markers = {}
+				local cursor = 0
 				for i = 1, math.min(#images, #saved) do
 					local mk = saved[i]
 					if

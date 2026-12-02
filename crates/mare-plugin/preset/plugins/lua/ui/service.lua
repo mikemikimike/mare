@@ -190,6 +190,7 @@ return function(D)
 		if not ok then
 			lib.fail("invalid_arguments", tostring(handle))
 		end
+		---@cast handle mare.KeymapHandle
 		local norm_key = handle.key or norm
 		ctx.bus:emit("ui/keymap-changed", {
 			context = context,
@@ -542,16 +543,19 @@ return function(D)
 
 	--- action(name, fn, opts) — a plugin-scoped named action (mare.keymap.action), gone when
 	--- the plugin is disposed; any default `opts.keys` bound by the plugin are removed with it.
+	---@param opts? {desc?: string, contexts?: mare.KeyContext[], priority?: number, keys?: table<mare.KeyContext, string|{key: string, when?: string|string[], priority?: number}|(string|{key: string, when?: string|string[], priority?: number}|{[1]: string, [2]?: string|string[]})[]>}
 	function service.action(_, caller, name, fn, opts)
 		local lib = require("mare_lib")
 		local owner, layer = caller_source(lib, caller)
-		local act_opts = {}
-		if type(opts) == "table" then
-			act_opts = table.copy(opts)
-		end
-		act_opts.owner = owner
-		act_opts.layer = layer
-		local h = mare.keymap.action(name, fn, act_opts)
+		local o = type(opts) == "table" and opts or {}
+		local h = mare.keymap.action(name, fn, {
+			desc = o.desc,
+			contexts = o.contexts,
+			priority = o.priority,
+			owner = owner,
+			layer = layer,
+			keys = o.keys,
+		})
 		caller:effect(function()
 			return h.remove
 		end, "ui action " .. tostring(name))
@@ -560,6 +564,7 @@ return function(D)
 
 	--- context(name, opts) — a plugin-scoped keymap subcontext (mare.keymap.context), gone
 	--- along with its descendants and bindings when the plugin is disposed
+	---@param opts {parent: mare.KeyContext, swallow_printable?: boolean, active?: boolean}
 	function service.context(_, caller, name, opts)
 		local h = mare.keymap.context(name, opts)
 		caller:effect(function()

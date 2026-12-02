@@ -22,6 +22,8 @@ return function(D)
 	---   approve(call, info, verdict) -> {decision,...}: replaces the built-in approval UI.
 	--- The tool runs inside a core execution context: every mare.fs / proc / http / net call
 	--- it makes is checked against the sandbox policy.
+	---@param call {id: string, name: string, arguments: table}
+	---@param opts? {approve?: function, cancel?: mare.Token, run_cancel?: mare.Token, on_output?: function, on_prepared?: function, on_settled?: function, on_state?: function, on_update?: function, sandbox?: any, declarations?: table, origin?: string, audience?: string, lifetime?: string}
 	function tools.execute(_, _, call, opts)
 		opts = table.copy(opts or {})
 		local execution_id = mare.crypto.uuid()
@@ -244,6 +246,7 @@ return function(D)
 		end
 		local permissions = D.svc.permissions
 		local scope_grants = permissions and permissions.grants and permissions:grants() or {}
+		---@type mare.ExecCtx
 		local ectx = {
 			session_id = session.session_id,
 			session_generation = session.session_epoch,
@@ -283,6 +286,7 @@ return function(D)
 					return true, { content = "Tool call cancelled", is_error = true, cancelled = true }
 				end
 				if effective_permissions then
+					---@cast effective_permissions mare.PermissionProfile
 					if permissions and permissions.commit_request and permissions:commit_request(frozen) == false then
 						return true, changed_refusal()
 					end
@@ -472,6 +476,7 @@ return function(D)
 		end
 		return 0
 	end
+	---@param info mare.ExecRecordInfo
 	local function record_exec_boundary(info)
 		if mare.exec and mare.exec.record then
 			pcall(mare.exec.record, info)
@@ -491,6 +496,7 @@ return function(D)
 			end
 		end
 		local sess = mare.projection.project(D.svc.session and D.svc.session:info() or {})
+		---@type mare.ExecRecordInfo
 		local trace_meta = {
 			phase = "start",
 			tool = type(safe) == "table" and safe.name or nil,

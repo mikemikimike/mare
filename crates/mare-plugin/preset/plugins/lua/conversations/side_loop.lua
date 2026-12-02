@@ -5,6 +5,9 @@ local lib = require("mare_lib")
 local load_project_value = lib.lazy(function()
 	return require("conversations.project_value")
 end)
+---@generic T
+---@param value T
+---@return T
 local function project_value(value)
 	return load_project_value()(value)
 end
@@ -80,7 +83,11 @@ local function seed_calls_completed(messages)
 	end
 end
 
+---@alias conversations.SeedContext { messages?: mare.Message[], [string]: any }
+---@param snapshot_ctx? conversations.SeedContext
+---@return mare.Message[]
 function M.seed(snapshot_ctx, activity)
+	---@type mare.Message[]
 	local messages = {}
 	for _, m in ipairs((snapshot_ctx and snapshot_ctx.messages) or {}) do
 		messages[#messages + 1] = project_value(lib.copy_deep(m))
@@ -137,16 +144,25 @@ function M.visible(side)
 	return table.concat(parts, "\n\n")
 end
 
+---@return {id: string, name: string, arguments: table}[]
 local function tool_calls_of(msg)
+	---@type {id: string, name: string, arguments: table}[]
 	local out = {}
 	for _, b in ipairs((type(msg) == "table" and msg.content) or {}) do
 		if type(b) == "table" and b.type == "tool_call" then
-			out[#out + 1] = b
+			out[#out + 1] = {
+				id = tostring(b.id or ""),
+				name = tostring(b.name or ""),
+				arguments = type(b.arguments) == "table" and b.arguments or {},
+			}
 		end
 	end
 	return out
 end
 
+---@param ctx mare.Ctx
+---@param side {id?: string, owner?: string, selected?: boolean, busy?: boolean, model: mare.Model, params?: table, effort?: string, system?: string, tool_names?: string[], messages: mare.Message[], calls?: table<string, boolean>, queue?: table[], worker_running?: boolean, cancel: mare.Token, turn_cancel?: mare.Token, text?: string, partial?: string, _text_chunks?: string[], _partial_chunks?: string[], boundary?: integer, tool?: table, tool_output?: string, turn_id?: string}
+---@param turn_cancel? mare.Token
 function M.run(ctx, side, text, images, draw, turn_cancel)
 	local lib = require("mare_lib")
 	local llm = ctx.llm
@@ -167,6 +183,7 @@ function M.run(ctx, side, text, images, draw, turn_cancel)
 		local base_defs = tools
 				and tools:definitions(side.model, side.tool_names, { include_deferred_candidates = true })
 			or {}
+		---@type mare.LlmRequest
 		local req = {
 			model = side.model,
 			params = side.params,
@@ -181,12 +198,15 @@ function M.run(ctx, side, text, images, draw, turn_cancel)
 		if lib.callable(llm.constrain_request) then
 			req = llm:constrain_request(req)
 		end
-		local base_bound, wire = {}, {}
+		local base_bound = {}
+		---@type table[]
+		local wire = {}
 		if tools and lib.callable(tools.bind_declarations) then
 			base_bound, wire = tools:bind_declarations(req.tools or {})
 		end
 		local bound = base_bound
 		req.tools = wire
+		---@type mare.LlmStreamControl
 		local control = {
 			tools_selected = function(names)
 				local kept = {}
@@ -272,6 +292,7 @@ function M.run(ctx, side, text, images, draw, turn_cancel)
 			}
 		end
 		for _, call in ipairs(calls) do
+			---@cast call {id: string, name: string, arguments: table}
 			if cancel:is_cancelled() or side.cancel:is_cancelled() then
 				return {
 					text = answer,
@@ -302,6 +323,7 @@ function M.run(ctx, side, text, images, draw, turn_cancel)
 			elseif type(msg_content) ~= "table" then
 				msg_content = mare.json.array()
 			end
+			---@type mare.Message
 			local tr = {
 				role = "tool_result",
 				tool_call_id = call.id,

@@ -694,6 +694,9 @@ function M.expand_argv_template(tpl, defaults, args)
 end
 
 --- Recursive copy of a table (non-tables are returned as they are).
+---@generic T
+---@param t T
+---@return T
 function M.copy_deep(t)
 	if type(t) ~= "table" then
 		return t
@@ -1622,6 +1625,7 @@ function M.quarantine_records(path, entries, reason, root_dir)
 		return path, nil
 	end
 	local payload = table.concat(lines, "\n") .. "\n"
+	---@type {mode?: integer, append?: boolean, atomic?: boolean, create_new?: boolean, sync_boundary?: string, root?: string, policies?: any[], cwd?: string, capture_snapshot?: boolean}
 	local opts = { append = true, mode = 384 }
 	if type(root_dir) == "string" and root_dir ~= "" then
 		opts.root = root_dir

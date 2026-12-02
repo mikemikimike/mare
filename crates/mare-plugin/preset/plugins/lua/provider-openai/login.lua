@@ -101,10 +101,14 @@ return function(D)
 	--- user approves it in any browser (the `/api/accounts/deviceauth` endpoints, 403/404 = still
 	--- pending, 15 minutes, then the code is exchanged with the redirect URI
 	--- `{issuer}/deviceauth/callback`).
-	local function login_device(lio)
+	---@param lio table
+	---@param cancel? mare.Token
+	local function login_device(lio, cancel)
+		local device_cancel = cancel
 		local function device_fallback_err(msg)
 			return { message = msg, _device_fallback = true }
 		end
+		---@param opts {url: string, method?: string, headers?: table<string,string>, body?: string, json?: any, form?: table<string,string>, timeout_ms?: number, cancel?: mare.Token, idle_timeout_ms?: number, header_timeout_ms?: number, first_event_timeout_ms?: number, manual_progress?: boolean, progress_idle_cap_ms?: number, fresh?: boolean, proxy?: string, connect_timeout_ms?: number, sse_max_line_bytes?: number, sse_max_event_bytes?: number, redirect?: "follow"|"manual"|"same-origin", max_redirects?: integer, block_private?: boolean}
 		local function fallback_request(opts)
 			check_not_cancelled(lio)
 			local ok, res = pcall(mare.http.request, opts)
@@ -121,7 +125,7 @@ return function(D)
 			method = "POST",
 			url = api .. "/deviceauth/usercode",
 			json = { client_id = CLIENT_ID },
-			cancel = lio.cancel,
+			cancel = device_cancel,
 			timeout_ms = 30000,
 			redirect = "same-origin",
 		})
@@ -152,7 +156,7 @@ return function(D)
 				method = "POST",
 				url = api .. "/deviceauth/token",
 				json = { device_auth_id = uc.device_auth_id, user_code = user_code },
-				cancel = lio.cancel,
+				cancel = device_cancel,
 				timeout_ms = 30000,
 				redirect = "same-origin",
 			})
@@ -166,7 +170,7 @@ return function(D)
 			if mare.task.clock() >= deadline then
 				error(device_fallback_err("device code login timed out after 15 minutes"), 0)
 			end
-			if not mare.task.sleep(math.min(interval * 1000, deadline - mare.task.clock()), lio.cancel) then
+			if not mare.task.sleep(math.min(interval * 1000, deadline - mare.task.clock()), device_cancel) then
 				lib.fail("cancelled", "login cancelled")
 			end
 		end
@@ -180,7 +184,7 @@ return function(D)
 			code = got.authorization_code,
 			code_verifier = got.code_verifier,
 			redirect_uri = base .. "/deviceauth/callback",
-		}, nil, { cancel = lio.cancel })
+		}, nil, { cancel = device_cancel })
 		check_not_cancelled(lio)
 		if not tok_ok then
 			error(device_fallback_err(tostring(type(tok) == "table" and tok.message or tok)), 0)
@@ -188,12 +192,14 @@ return function(D)
 		if not tok.account_id then
 			error("failed to read ChatGPT account id from token", 0)
 		end
-		llm:auth_set("openai-codex", tok, { cancel = lio.cancel })
+		llm:auth_set("openai-codex", tok, { cancel = device_cancel })
 	end
 
 	--- login(io): ChatGPT (browser OAuth or device code) or an API key. Without a browser (SSH, no
 	--- display) the device code comes first; if it fails, the browser login is offered.
+	---@param lio? { method?: string, key?: string, cancel?: mare.Token, say?: fun(msg: string), ask?: (fun(title: string, opts?: table): string?), choose?: (fun(title: string, items: table[]): integer?) }
 	local function login(lio)
+		local cancel = type(lio) == "table" and lio.cancel or nil
 		lio = llm:login_io(lio)
 		local method = lio.method or (lio.key and "api_key")
 		if not method then
@@ -221,7 +227,7 @@ return function(D)
 			method = llm:no_browser() and "device" or "oauth"
 		end
 		if method == "device" then
-			local ok, err = pcall(login_device, lio)
+			local ok, err = pcall(login_device, lio, cancel)
 			if not ok then
 				local cancelled = (lio.cancel and lio.cancel:is_cancelled())
 					or (type(err) == "table" and (err.code == "cancelled" or err.code == "aborted"))

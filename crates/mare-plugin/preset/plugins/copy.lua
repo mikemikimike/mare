@@ -173,8 +173,12 @@ return {
 			local msgs = agent:list_messages().data
 			local seen = 0
 			for i = #msgs, 1, -1 do
-				if msgs[i].role == "assistant" then
-					local t = ctx.llm:text_of(msgs[i])
+				local msg = msgs[i]
+				if type(msg) == "table" and msg.role == "assistant" then
+					local t = ctx.llm:text_of({
+						role = "assistant",
+						content = type(msg.content) == "table" and msg.content or {},
+					})
 					if t ~= "" then
 						seen = seen + 1
 						if seen == n then
@@ -293,6 +297,7 @@ return {
 			if #blocks == 0 or always_full() or not ui.connected() then
 				return M.text(M, nil, full, "the response")
 			end
+			---@type mare.SelectItem[]
 			local items = {}
 			for i, b in ipairs(blocks) do
 				local n = select(2, b.code:gsub("\n", "")) + 1

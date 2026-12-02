@@ -70,16 +70,20 @@ fn wrap(t: &str) -> String {
     }
 }
 
+fn schema_additional_properties(schema: &Json) -> Option<String> {
+    match schema.get("additionalProperties") {
+        Some(Json::Object(values)) => Some(luals_type(&Json::Object(values.clone()))),
+        Some(Json::Bool(true)) => Some("any".to_owned()),
+        _ => None,
+    }
+}
+
 fn object_type(schema: &Json) -> String {
     let required: BTreeSet<&str> =
         schema.get("required").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str).collect();
     // `additionalProperties`: a schema types the other fields; `true` allows any; absent or
     // false closes the object
-    let extra = match schema.get("additionalProperties") {
-        Some(Json::Object(values)) => Some(luals_type(&Json::Object(values.clone()))),
-        Some(Json::Bool(true)) => Some("any".to_owned()),
-        _ => None,
-    };
+    let extra = schema_additional_properties(schema);
     match schema.get("properties").and_then(Json::as_object) {
         Some(properties) if !properties.is_empty() => {
             let mut fields: Vec<String> = properties
@@ -343,16 +347,17 @@ pub fn luals_events(contracts: &std::collections::BTreeMap<String, ServiceContra
         "---@meta _\n\
          -- GENERATED from mare-protocol event registry and built-in service contracts: do not edit.\n\
          -- Regenerate: UPDATE_GENERATED=1 cargo test -p mare-cli generated_luals_are_current\n\n\
-         ---@class mare.EventEnvelope\n\
+         ---@class (exact) mare.EventEnvelope\n\
          ---@field type string\n\
          ---@field session_id? string\n\
          ---@field session_epoch string\n\
          ---@field seq? integer\n\
          ---@field turn_id? string\n\
          ---@field next? fun(data?: any): any\n\n\
-         ---@class mare.OnOptions\n\
+         ---@class (exact) mare.OnOptions\n\
          ---@field prepend? boolean\n\
-         ---@field global? boolean\n",
+         ---@field global? boolean\n\
+         ---@field timeout_ms? number|false\n",
     );
 
     let mut overloads = Vec::new();
@@ -376,13 +381,18 @@ pub fn luals_events(contracts: &std::collections::BTreeMap<String, ServiceContra
             .flatten()
             .filter_map(Json::as_str)
             .collect();
+        let extra = schema_additional_properties(&entry.data);
         if let Some(props) = props
             && !props.is_empty()
         {
-            let _ = writeln!(out, "---@class {ident}");
+            let class_tag = if extra.is_some() { "---@class" } else { "---@class (exact)" };
+            let _ = writeln!(out, "{class_tag} {ident}");
             for (k, v) in props {
                 let opt = if required.contains(k.as_str()) { "" } else { "?" };
                 let _ = writeln!(out, "---@field {k}{opt} {}", luals_type(v));
+            }
+            if let Some(values) = extra {
+                let _ = writeln!(out, "---@field [string] {values}");
             }
         } else {
             let _ = writeln!(out, "---@alias {ident} {}", luals_type(&entry.data));
@@ -430,7 +440,9 @@ pub fn luals_named_type(service: &str, name: &str, spec: &NamedTypeSpec) -> Stri
             let _ = writeln!(out, "--- {line}");
         }
     }
-    let _ = writeln!(out, "---@class {}", spec.class);
+    let extra = schema_additional_properties(&spec.schema);
+    let class_tag = if extra.is_some() { "---@class" } else { "---@class (exact)" };
+    let _ = writeln!(out, "{class_tag} {}", spec.class);
 
     let mut fields: BTreeMap<&str, String> = BTreeMap::new();
     if let Some(properties) = spec.schema.get("properties").and_then(Json::as_object) {
@@ -466,6 +478,9 @@ pub fn luals_named_type(service: &str, name: &str, spec: &NamedTypeSpec) -> Stri
         if emitted.insert(*k) {
             let _ = writeln!(out, "---@field {k}? {ty}");
         }
+    }
+    if let Some(values) = extra {
+        let _ = writeln!(out, "---@field [string] {values}");
     }
     out
 }
@@ -528,11 +543,68 @@ mod tests {
         let parsed = crate::contracts::parse_contracts(&lua, value).unwrap();
         let generated = luals_named_types(&parsed);
         let widget = generated.get("widget").expect("widget generated");
-        assert!(widget.contains("---@class mare.Widget\n"), "{widget}");
+        assert!(widget.contains("---@class (exact) mare.Widget\n"), "{widget}");
         assert!(widget.contains("---@field id string\n"), "{widget}");
         assert!(widget.contains("---@field kind string\n"), "{widget}");
         assert!(widget.contains("---@field count? integer\n"), "{widget}");
         assert!(widget.contains("---@field cached? boolean\n"), "{widget}");
+
+        let svc = luals_types("demo", "mare.DemoService", parsed.get("demo").unwrap());
+        assert!(svc.contains("---@class mare.DemoService\n"), "{svc}");
+        assert!(!svc.contains("---@class (exact) mare.DemoService\n"), "{svc}");
+
+        let open_val: mlua::Value = lua
+            .load(
+                r#"return {
+                    demo = {
+                        methods = { ping = { doc = "ping", result = { type = "boolean" } } },
+                        events = {
+                            ["opened"] = {
+                                doc = "open event",
+                                data = {
+                                    type = "object",
+                                    properties = { kind = { type = "string" } },
+                                    required = { "kind" },
+                                    additionalProperties = true,
+                                },
+                            },
+                            ["sealed"] = {
+                                doc = "closed event",
+                                data = {
+                                    type = "object",
+                                    properties = { kind = { type = "string" } },
+                                    required = { "kind" },
+                                },
+                            },
+                        },
+                        types = {
+                            bag = {
+                                class = "mare.OpenBag",
+                                schema = {
+                                    type = "object",
+                                    properties = { id = { type = "string" } },
+                                    required = { "id" },
+                                    additionalProperties = { type = "number" },
+                                },
+                            },
+                        },
+                    },
+                }"#,
+            )
+            .eval()
+            .unwrap();
+        let open_parsed = crate::contracts::parse_contracts(&lua, open_val).unwrap();
+        let open_types = luals_named_types(&open_parsed);
+        let bag = open_types.get("bag").expect("bag generated");
+        assert!(bag.contains("---@class mare.OpenBag\n"), "{bag}");
+        assert!(!bag.contains("---@class (exact) mare.OpenBag\n"), "{bag}");
+        assert!(bag.contains("---@field [string] number\n"), "{bag}");
+
+        let events = luals_events(&open_parsed);
+        assert!(events.contains("---@class mare.event.demo__opened\n"), "{events}");
+        assert!(!events.contains("---@class (exact) mare.event.demo__opened\n"), "{events}");
+        assert!(events.contains("---@field [string] any\n"), "{events}");
+        assert!(events.contains("---@class (exact) mare.event.demo__sealed\n"), "{events}");
     }
 
     #[test]
