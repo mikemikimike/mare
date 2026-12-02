@@ -550,3 +550,1101 @@ fn clean_protects_unpushed_local_commits_on_branch_and_detached_head() {
     assert!(checkout_dir.exists(), "unpushed detached HEAD checkout must not be deleted: {logs:?}");
     assert!(logs.iter().any(|l| l.contains("local-only commits")), "{logs:?}");
 }
+
+#[test]
+fn clean_protects_isolated_detached_head_and_tag_only_commits() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let bare = remote.path().join("upstream.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    let seed = remote.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "hi\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+
+    let url = "https://example.com/me/tag-demo.git";
+    let cfg = serde_json::json!({});
+    let checkout_dir = crate::checkout_dir(url);
+    std::fs::create_dir_all(checkout_dir.parent().unwrap()).unwrap();
+    git(remote.path(), &["clone", bare.to_str().unwrap(), checkout_dir.to_str().unwrap()]);
+
+    // 1. Isolated detached-HEAD commit: `main` stays at `origin/main` so `--branches --not --remotes` is 0.
+    git(&checkout_dir, &["checkout", "--detach", "origin/main"]);
+    std::fs::write(checkout_dir.join("detached.txt"), "detached\n").unwrap();
+    git(&checkout_dir, &["add", "detached.txt"]);
+    git(&checkout_dir, &["commit", "-m", "isolated detached commit"]);
+
+    let mut logs = Vec::new();
+    crate::ops::clean::remove_unused(&cfg, false, &mut |line| logs.push(line)).unwrap();
+    assert!(checkout_dir.exists(), "isolated detached-HEAD commit must not be deleted: {logs:?}");
+    assert!(logs.iter().any(|l| l.contains("local-only commits")), "{logs:?}");
+
+    // 2. Tag-only local commit: tag the detached commit, then return HEAD to `origin/main` so
+    //    both `--branches --not --remotes` and `HEAD --not --remotes` are 0; only `--tags` reaches it.
+    git(&checkout_dir, &["tag", "-a", "local-save", "-m", "keep me"]);
+    git(&checkout_dir, &["checkout", "--detach", "origin/main"]);
+
+    logs.clear();
+    crate::ops::clean::remove_unused(&cfg, false, &mut |line| logs.push(line)).unwrap();
+    assert!(checkout_dir.exists(), "tag-only local commit must not be deleted: {logs:?}");
+    assert!(logs.iter().any(|l| l.contains("local-only commits")), "{logs:?}");
+}
+
+#[test]
+fn clean_preserves_concurrently_reacquired_checkout_reference() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_b = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed = remote.path().join("pkg");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return {}\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+
+    let url = seed.to_string_lossy().to_string();
+    let cfg_a_with = serde_json::json!({
+        "__plugin_project_dir": proj_a.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [{ "name": "me/shared", "url": url, "branch": "main", "project_lock": true }],
+    });
+    let cfg_a_empty = serde_json::json!({
+        "__plugin_project_dir": proj_a.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [],
+    });
+    let cfg_b_with = serde_json::json!({
+        "__plugin_project_dir": proj_b.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [{ "name": "me/shared", "url": url, "branch": "main", "project_lock": true }],
+    });
+
+    // Both projects A and B initially install and reference the shared checkout.
+    crate::ops::sync::sync(&cfg_a_with, &mut |_| ()).unwrap();
+    crate::ops::sync::sync(&cfg_b_with, &mut |_| ()).unwrap();
+
+    let checkout = crate::checkout_dir(&url);
+    let lock_a = crate::lock_path(&cfg_a_with);
+    let lock_b = crate::lock_path(&cfg_b_with);
+
+    // Simulate project A removing `me/shared` and running `clean`, while between `clean`
+    // dropping `_lock_guard` and acquiring `checkout_lock`, project A concurrently runs `sync`
+    // again and re-registers `lock_a`'s checkout reference.
+    let cfg_a_readd = cfg_a_with.clone();
+    *crate::ops::clean::BEFORE_UNREGISTER_CHECKOUT_REF.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Box::new(move || {
+            crate::ops::sync::sync(&cfg_a_readd, &mut |_| ()).unwrap();
+        }));
+
+    crate::ops::clean::remove_unused(&cfg_a_empty, false, &mut |_| ()).unwrap();
+
+    // Now project A's lockfile STILL references `checkout`, so `other_scope_reference` from B
+    // (checking against a different commit) MUST still see project A's `.refs` record!
+    let other_commit = "0".repeat(40);
+    let ref_a = crate::lock::other_scope_reference(&checkout, &lock_b, Some(&other_commit), false).unwrap();
+    assert_eq!(
+        ref_a.as_deref(),
+        Some(lock_a.as_path()),
+        "concurrently re-acquired shared checkout reference must not be unregistered by stale clean"
+    );
+}
+
+#[test]
+fn unchanged_startup_reuses_package_integrity_checks() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed = remote.path().join("pkg-hash");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return { name = 'p' }\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+
+    let url = seed.to_string_lossy().to_string();
+    let cfg = serde_json::json!({
+        "packages": [{ "name": "me/pkg-hash", "url": url, "branch": "main" }],
+    });
+    crate::ops::sync::sync(&cfg, &mut |_| ()).unwrap();
+
+    let before = crate::verify_hash_call_count();
+    let cache = crate::IntegrityCache::new();
+    crate::with_integrity_cache(&cache, || {
+        let needs = crate::needs_install(&cfg);
+        assert!(!needs);
+        let notices = crate::install_missing(&cfg, &mut |_| ());
+        assert!(notices.is_empty(), "{notices:?}");
+        let probs = crate::problems(&cfg);
+        assert!(probs.is_empty(), "{probs:?}");
+        let inst = crate::installed(&cfg);
+        assert_eq!(inst.len(), 1);
+    });
+    let after = crate::verify_hash_call_count();
+    let calls = after - before;
+    eprintln!("unchanged startup phases verify_hash calls: {calls}");
+    assert_eq!(calls, 1, "expected 1 verify_hash call across unchanged startup phases, got {calls}");
+}
+
+#[test]
+fn integrity_cache_recomputes_after_invalidation_and_checkout_mutation() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed = remote.path().join("pkg-inv");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return { name = 'p' }\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "v1"]);
+    let rev1 = String::from_utf8(
+        std::process::Command::new("git").current_dir(&seed).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let url = seed.to_string_lossy().to_string();
+    let cfg = serde_json::json!({
+        "packages": [{ "name": "me/pkg-inv", "url": url, "branch": "main" }],
+    });
+    crate::ops::sync::sync(&cfg, &mut |_| ()).unwrap();
+
+    let checkout = crate::checkout_dir(&url);
+    let cache = crate::IntegrityCache::new();
+    let base = crate::verify_hash_call_count();
+    crate::with_integrity_cache(&cache, || {
+        assert!(!crate::needs_install(&cfg));
+        assert!(crate::problems(&cfg).is_empty());
+        assert_eq!(crate::installed(&cfg).len(), 1);
+    });
+    assert_eq!(crate::verify_hash_call_count() - base, 1);
+
+    // Explicit checkout invalidation triggers fresh verification on next read.
+    cache.invalidate_checkout(&checkout);
+    crate::with_integrity_cache(&cache, || {
+        assert!(crate::problems(&cfg).is_empty());
+        assert_eq!(crate::installed(&cfg).len(), 1);
+    });
+    assert_eq!(crate::verify_hash_call_count() - base, 2);
+
+    // A checkout mutation (updating to a new commit) within the same cache scope invalidates
+    // cached HEAD/hash entries and avoids returning stale results.
+    std::fs::write(seed.join("plugins/p.lua"), "return { name = 'p2' }\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "v2"]);
+    let rev2 = String::from_utf8(
+        std::process::Command::new("git").current_dir(&seed).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_ne!(rev1, rev2);
+
+    crate::with_integrity_cache(&cache, || {
+        assert!(!crate::needs_install(&cfg));
+        crate::ops::update::update(&cfg, None, false, &mut |_| ()).unwrap();
+        let locked = crate::read_lock(&cfg).unwrap();
+        assert_eq!(locked.packages["me/pkg-inv"].commit, rev2);
+        assert!(!crate::needs_install(&cfg));
+        assert_eq!(crate::installed(&cfg).len(), 1);
+    });
+    assert!(
+        crate::verify_hash_call_count() - base >= 3,
+        "mutation inside IntegrityCache scope must re-verify after invalidation"
+    );
+}
+
+#[test]
+fn case_insensitive_checkout_identity_preserves_refs_and_remote_url_casing() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_b = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let url_upper = "https://GitHub.com/OrgName/CaseRepo.git";
+    let url_lower = "https://github.com/orgname/caserepo.git";
+    assert_eq!(crate::source::strip_url_credentials(url_upper), url_upper, "remote URL casing must not be lowercased");
+
+    let dir_upper = crate::checkout_dir(url_upper);
+    let dir_lower = crate::checkout_dir(url_lower);
+    assert!(dir_upper.ends_with("github.com/OrgName/CaseRepo"));
+    assert!(dir_lower.ends_with("github.com/orgname/caserepo"));
+    assert!(crate::lock::same_checkout_dir(&dir_upper, &dir_lower));
+    assert_eq!(crate::lock::checkout_lock_path(&dir_upper), crate::lock::checkout_lock_path(&dir_lower));
+
+    // Materialize a real git checkout at `dir_upper` while project A holds a lock entry with
+    // `url_upper` (preserving original URL case) and project B checks via `dir_lower`.
+    std::fs::create_dir_all(&dir_upper).unwrap();
+    let init = std::process::Command::new("git").current_dir(&dir_upper).args(["init", "-b", "main"]).output().unwrap();
+    assert!(init.status.success());
+
+    let lock_a = proj_a.path().join(".mare/mare-lock.json");
+    let lock_b = proj_b.path().join(".mare/mare-lock.json");
+    let commit = "1".repeat(40);
+    let mut lf_a = crate::LockFile::default();
+    lf_a.packages.insert(
+        "OrgName/CaseRepo".into(),
+        crate::LockEntry {
+            url: url_upper.into(),
+            commit: commit.clone(),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock_a, &lf_a).unwrap();
+    crate::lock::register_checkout_reference(&dir_upper, &lock_a).unwrap();
+
+    // Another scope querying with `dir_lower` sees `lock_a`'s reference and does not prune it.
+    let found = crate::lock::other_scope_reference(&dir_lower, &lock_b, None, true).unwrap();
+    assert_eq!(found.as_deref(), Some(lock_a.as_path()));
+
+    // Scope B cleaning with no packages must keep `dir_upper` because of scope A's reference.
+    let cfg_b_empty = serde_json::json!({
+        "__plugin_project_dir": proj_b.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [],
+    });
+    let mut logs = Vec::new();
+    crate::ops::clean::remove_unused(&cfg_b_empty, false, &mut |l| logs.push(l)).unwrap();
+    assert!(dir_upper.exists(), "shared checkout preserved across case-folded identity: {logs:?}");
+    assert_eq!(
+        crate::lock::read_lock_at(&lock_a).unwrap().packages["OrgName/CaseRepo"].url,
+        url_upper,
+        "remote URL in lockfile must preserve original casing"
+    );
+}
+
+#[test]
+fn legacy_raw_refs_are_preserved_by_other_scope_clean_and_unregister_if_unused() {
+    use sha2::{Digest, Sha256};
+
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_b = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let url_upper = "https://github.com/LegacyOrg/LegacyRepo.git";
+    let url_lower = "https://github.com/legacyorg/legacyrepo.git";
+    let dir_upper = crate::checkout_dir(url_upper);
+    let dir_lower = crate::checkout_dir(url_lower);
+    std::fs::create_dir_all(&dir_upper).unwrap();
+    let init = std::process::Command::new("git").current_dir(&dir_upper).args(["init", "-b", "main"]).output().unwrap();
+    assert!(init.status.success());
+
+    let lock_a = proj_a.path().join(".mare/mare-lock.json");
+    let lock_b = proj_b.path().join(".mare/mare-lock.json");
+    let commit = "2".repeat(40);
+    let mut lf_a = crate::LockFile::default();
+    lf_a.packages.insert(
+        "LegacyOrg/LegacyRepo".into(),
+        crate::LockEntry {
+            url: url_upper.into(),
+            commit,
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock_a, &lf_a).unwrap();
+
+    // Seed pre-upgrade legacy `.refs` directory keyed by raw `dir_upper` & raw `lock_a` string.
+    let raw_checkout_hex = hex::encode(Sha256::digest(dir_upper.to_string_lossy().as_bytes()));
+    let raw_lock_hex = hex::encode(Sha256::digest(lock_a.to_string_lossy().as_bytes()));
+    let legacy_refs_dir = mare_shared::paths::packages_dir().join(".locks").join(format!("{raw_checkout_hex}.refs"));
+    std::fs::create_dir_all(&legacy_refs_dir).unwrap();
+    let legacy_ref_file = legacy_refs_dir.join(raw_lock_hex);
+    std::fs::write(
+        &legacy_ref_file,
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": lock_a }).to_string(),
+    )
+    .unwrap();
+    assert_ne!(
+        legacy_refs_dir,
+        crate::lock::checkout_lock_path(&dir_lower).with_extension("refs"),
+        "normalized `.refs` dir differs from legacy raw `.refs` dir"
+    );
+
+    // Other-scope lookup (even with case-insensitive canonical key differing from legacy raw dir)
+    // must see legacy `.refs`.
+    let found = crate::lock::other_scope_reference(&dir_upper, &lock_b, None, true).unwrap();
+    assert_eq!(found.as_deref(), Some(lock_a.as_path()));
+    assert!(legacy_ref_file.exists());
+
+    // Scope B cleaning must preserve `dir_upper`.
+    let cfg_b_empty = serde_json::json!({
+        "__plugin_project_dir": proj_b.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [],
+    });
+    crate::ops::clean::remove_unused(&cfg_b_empty, false, &mut |_| ()).unwrap();
+    assert!(dir_upper.exists(), "clean must preserve checkout referenced by legacy `.refs`");
+
+    // Once `lock_a` drops the package, `unregister_checkout_reference_if_unused` cleans legacy `.refs`.
+    crate::lock::unregister_checkout_reference_if_unused(&dir_upper, &lock_a).unwrap();
+    assert!(legacy_ref_file.exists(), "still-referenced lockfile keeps legacy `.refs`");
+    crate::lock::write_lock(&lock_a, &crate::LockFile::default()).unwrap();
+    crate::lock::unregister_checkout_reference_if_unused(&dir_upper, &lock_a).unwrap();
+    assert!(!legacy_ref_file.exists(), "unused legacy `.refs` file must be removed");
+    assert!(!legacy_refs_dir.exists(), "empty legacy `.refs` directory must be pruned");
+
+    // On Unix, also verify symlink-aliased MARE_HOME resolves back to legacy canonical `.refs`.
+    #[cfg(unix)]
+    {
+        drop(_ci_guard);
+        let alias_root = tempfile::tempdir().unwrap();
+        let home_link = alias_root.path().join("home-link");
+        std::os::unix::fs::symlink(home.path(), &home_link).unwrap();
+        unsafe { std::env::set_var("MARE_HOME", &home_link) };
+
+        let alias_dir = crate::checkout_dir(url_upper);
+        let canon_dir = dunce::canonicalize(&dir_upper).unwrap();
+        let legacy_canon_hex = hex::encode(Sha256::digest(canon_dir.to_string_lossy().as_bytes()));
+        let legacy_canon_refs =
+            mare_shared::paths::packages_dir().join(".locks").join(format!("{legacy_canon_hex}.refs"));
+        std::fs::create_dir_all(&legacy_canon_refs).unwrap();
+        let lock_a_canon_hex = hex::encode(Sha256::digest(lock_a.to_string_lossy().as_bytes()));
+        let legacy_canon_file = legacy_canon_refs.join(lock_a_canon_hex);
+        crate::lock::write_lock(&lock_a, &lf_a).unwrap();
+        std::fs::write(
+            &legacy_canon_file,
+            serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": lock_a }).to_string(),
+        )
+        .unwrap();
+
+        let found_alias = crate::lock::other_scope_reference(&alias_dir, &lock_b, None, false).unwrap();
+        assert_eq!(found_alias.as_deref(), Some(lock_a.as_path()));
+        crate::lock::write_lock(&lock_a, &crate::LockFile::default()).unwrap();
+        crate::lock::unregister_checkout_reference_if_unused(&alias_dir, &lock_a).unwrap();
+        assert!(!legacy_canon_file.exists());
+        assert!(!legacy_canon_refs.exists());
+    }
+}
+
+#[test]
+fn pre_checkout_capture_reads_live_head_over_stale_integrity_cache_and_rolls_back() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let seed = remote.path().join("pkg-live");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return { name = 'v1' }\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "v1"]);
+    let rev1 = git(&seed, &["rev-parse", "HEAD"]);
+
+    std::fs::write(seed.join("plugins/p.lua"), "return { name = 'v2' }\n").unwrap();
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "v2"]);
+    let rev2 = git(&seed, &["rev-parse", "HEAD"]);
+    assert_ne!(rev1, rev2);
+
+    let url = seed.to_string_lossy().to_string();
+    let cfg = serde_json::json!({
+        "packages": [{ "name": "me/pkg-live", "url": url, "rev": rev1 }],
+    });
+    crate::ops::sync::sync(&cfg, &mut |_| ()).unwrap();
+    let checkout = crate::checkout_dir(&url);
+    let o = crate::PkgOptions::from_config(&cfg);
+
+    let cache = crate::IntegrityCache::new();
+    crate::with_integrity_cache(&cache, || {
+        // Pre-populate cache with HEAD=rev1 and HashCheck::Ok before external repo mutation.
+        assert!(!crate::needs_install(&cfg));
+        assert_eq!(crate::installed(&cfg).len(), 1);
+
+        // Simulate another process checking out rev2 behind our unlocked IntegrityCache.
+        git(&checkout, &["fetch", "--quiet", "origin"]);
+        git(&checkout, &["checkout", "--quiet", "--detach", &rev2]);
+
+        // PreCheckout::capture must ignore stale cached `rev1` and record live `rev2`.
+        let pre = crate::repo::checkout::PreCheckout::capture(&o, checkout.clone());
+        assert_eq!(pre.head.as_deref(), Some(rev2.as_str()));
+
+        // Move checkout to rev1 as if an in-progress op changed HEAD, then fail & roll back.
+        let _ = crate::repo::checkout::checkout(&o, &checkout, &rev1, false).unwrap();
+        let rb = pre.handle_result(Err(anyhow::anyhow!("boom")), &o, false, &mut |_| ());
+        assert!(rb.is_err());
+
+        // Rollback restored live pre-op `rev2`, and `needs_install` no longer trusts stale `rev1`.
+        assert_eq!(crate::repo::checkout::head(&o, &checkout).as_deref(), Some(rev2.as_str()));
+        assert!(crate::needs_install(&cfg), "stale cache must be invalidated so rev2 != locked rev1");
+    });
+}
+
+#[test]
+fn repair_lock_acquires_checkout_locks_in_deterministic_order_and_avoids_deadlock() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_ab = tempfile::tempdir().unwrap();
+    let proj_ba = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed_a = remote.path().join("repo-a");
+    let seed_b = remote.path().join("repo-b");
+    for (seed, name) in [(&seed_a, "a"), (&seed_b, "b")] {
+        std::fs::create_dir_all(seed.join("plugins")).unwrap();
+        std::fs::write(seed.join("plugins/init.lua"), format!("return {{ name = '{name}' }}\n")).unwrap();
+        git(seed, &["init", "-b", "main"]);
+        git(seed, &["add", "."]);
+        git(seed, &["commit", "-m", "init"]);
+    }
+
+    let url_a = seed_a.to_string_lossy().to_string();
+    let url_b = seed_b.to_string_lossy().to_string();
+    let cfg_ab = serde_json::json!({
+        "__plugin_project_dir": proj_ab.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [
+            { "name": "me/a", "url": url_a, "branch": "main", "project_lock": true },
+            { "name": "me/b", "url": url_b, "branch": "main", "project_lock": true },
+        ],
+    });
+    let cfg_ba = serde_json::json!({
+        "__plugin_project_dir": proj_ba.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [
+            { "name": "me/b", "url": url_b, "branch": "main", "project_lock": true },
+            { "name": "me/a", "url": url_a, "branch": "main", "project_lock": true },
+        ],
+    });
+
+    assert_eq!(
+        crate::ops::restore::sorted_repair_checkout_dirs(&crate::specs(&cfg_ab)),
+        crate::ops::restore::sorted_repair_checkout_dirs(&crate::specs(&cfg_ba)),
+        "checkout lock order must be independent of spec declaration order"
+    );
+
+    crate::ops::sync::sync(&cfg_ab, &mut |_| ()).unwrap();
+    crate::ops::sync::sync(&cfg_ba, &mut |_| ()).unwrap();
+
+    // Concurrently run repair_lock with opposite spec declaration orders.
+    std::thread::scope(|s| {
+        let t1 = s.spawn(|| {
+            for _ in 0..10 {
+                let _ = std::fs::write(crate::lock_path(&cfg_ab), "{corrupt");
+                crate::ops::restore::repair_lock(&cfg_ab).unwrap();
+            }
+        });
+        let t2 = s.spawn(|| {
+            for _ in 0..10 {
+                let _ = std::fs::write(crate::lock_path(&cfg_ba), "{corrupt");
+                crate::ops::restore::repair_lock(&cfg_ba).unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
+}
+
+#[test]
+fn legacy_third_spelling_refs_preserved_while_unrelated_canonical_refs_untouched() {
+    use sha2::{Digest, Sha256};
+
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_b = tempfile::tempdir().unwrap();
+    let proj_other = tempfile::tempdir().unwrap();
+    let proj_corrupt = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let url_disk = "https://github.com/LegacyOrg/LegacyRepo.git";
+    let url_query = "https://github.com/legacyorg/legacyrepo.git";
+    let url_third = "https://github.com/LEGACYorg/legacyREPO.git";
+    let dir_disk = crate::checkout_dir(url_disk);
+    let dir_query = crate::checkout_dir(url_query);
+    let dir_third = crate::checkout_dir(url_third);
+    std::fs::create_dir_all(&dir_disk).unwrap();
+    let init = std::process::Command::new("git").current_dir(&dir_disk).args(["init", "-b", "main"]).output().unwrap();
+    assert!(init.status.success());
+
+    let lock_a = proj_a.path().join(".mare/mare-lock.json");
+    let lock_b = proj_b.path().join(".mare/mare-lock.json");
+    let commit = "3".repeat(40);
+    let mut lf_a = crate::LockFile::default();
+    lf_a.packages.insert(
+        "LegacyOrg/LegacyRepo".into(),
+        crate::LockEntry {
+            url: url_third.into(),
+            commit: commit.clone(),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock_a, &lf_a).unwrap();
+
+    // Seed pre-upgrade legacy `.refs` under a third raw spelling `dir_third` (not in `checkout_reference_dirs(&dir_query)`).
+    let third_hex = hex::encode(Sha256::digest(dir_third.to_string_lossy().as_bytes()));
+    let lock_a_hex = hex::encode(Sha256::digest(lock_a.to_string_lossy().as_bytes()));
+    let legacy_third_refs = mare_shared::paths::packages_dir().join(".locks").join(format!("{third_hex}.refs"));
+    std::fs::create_dir_all(&legacy_third_refs).unwrap();
+    let legacy_third_file = legacy_third_refs.join(lock_a_hex);
+    std::fs::write(
+        &legacy_third_file,
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": lock_a }).to_string(),
+    )
+    .unwrap();
+
+    // Also create an unrelated canonical checkout/lockfile + an unrelated corrupt lockfile in `.locks`.
+    let unrelated_url = "https://github.com/other/pkg.git";
+    let unrelated_dir = crate::checkout_dir(unrelated_url);
+    let lock_unrelated = proj_other.path().join(".mare/mare-lock.json");
+    let mut lf_other = crate::LockFile::default();
+    lf_other.packages.insert(
+        "other/pkg".into(),
+        crate::LockEntry {
+            url: unrelated_url.into(),
+            commit: "4".repeat(40),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock_unrelated, &lf_other).unwrap();
+    crate::lock::register_checkout_reference(&unrelated_dir, &lock_unrelated).unwrap();
+    let unrelated_refs = crate::lock::checkout_lock_path(&unrelated_dir).with_extension("refs");
+
+    let corrupt_dir = crate::checkout_dir("https://github.com/broken/pkg.git");
+    let lock_corrupt = proj_corrupt.path().join(".mare/mare-lock.json");
+    std::fs::create_dir_all(lock_corrupt.parent().unwrap()).unwrap();
+    std::fs::write(&lock_corrupt, "{not valid json").unwrap();
+    crate::lock::register_checkout_reference(&corrupt_dir, &lock_corrupt).unwrap();
+
+    // Querying via `dir_query` must find `lock_a` via fallback scan, ignore corrupt lockfile,
+    // and leave `unrelated_refs` intact.
+    let found = crate::lock::other_scope_reference(&dir_query, &lock_b, None, true).unwrap();
+    assert_eq!(found.as_deref(), Some(lock_a.as_path()));
+    assert!(legacy_third_file.exists());
+    assert!(unrelated_refs.exists());
+
+    // Scope B cleaning must preserve `dir_disk` and keep `unrelated_refs`.
+    let cfg_b_empty = serde_json::json!({
+        "__plugin_project_dir": proj_b.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [],
+    });
+    crate::ops::clean::remove_unused(&cfg_b_empty, false, &mut |_| ()).unwrap();
+    assert!(dir_disk.exists(), "clean must preserve checkout referenced by third-spelling legacy `.refs`");
+    assert!(unrelated_refs.exists(), "unrelated canonical `.refs` must remain untouched");
+
+    // `unregister_checkout_reference_if_unused` keeps ref while active, then cleans it when dropped.
+    crate::lock::unregister_checkout_reference_if_unused(&dir_query, &lock_a).unwrap();
+    assert!(legacy_third_file.exists());
+    crate::lock::write_lock(&lock_a, &crate::LockFile::default()).unwrap();
+    crate::lock::unregister_checkout_reference_if_unused(&dir_query, &lock_a).unwrap();
+    assert!(!legacy_third_file.exists(), "unused third-spelling legacy `.refs` file must be removed");
+    assert!(!legacy_third_refs.exists(), "empty third-spelling legacy `.refs` dir must be pruned");
+    assert!(unrelated_refs.exists(), "unrelated canonical `.refs` must stay intact after cleanup");
+}
+
+#[test]
+fn clean_removes_legacy_refs_when_deleting_unreferenced_checkout() {
+    use sha2::{Digest, Sha256};
+
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_stale = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed = remote.path().join("LegacyCleanRepo");
+    let bare = remote.path().join("LegacyCleanRepo.git");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return {}\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(remote.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+
+    let url = "https://example.com/LegacyOrg/LegacyCleanRepo.git";
+    let dir_on_disk = crate::checkout_dir(url);
+    std::fs::create_dir_all(dir_on_disk.parent().unwrap()).unwrap();
+    git(remote.path(), &["clone", bare.to_str().unwrap(), dir_on_disk.to_str().unwrap()]);
+    assert!(dir_on_disk.exists());
+
+    // Seed a pre-delete raw `.refs` directory whose lockfile is empty, plus a third-spelling
+    // fallback `.refs` directory pointing to a missing lockfile.
+    let raw_hex = hex::encode(Sha256::digest(dir_on_disk.to_string_lossy().as_bytes()));
+    let pre_delete_legacy_refs = mare_shared::paths::packages_dir().join(".locks").join(format!("{raw_hex}.refs"));
+    std::fs::create_dir_all(&pre_delete_legacy_refs).unwrap();
+    let stale_lock = proj_stale.path().join(".mare/mare-lock.json");
+    crate::lock::write_lock(&stale_lock, &crate::LockFile::default()).unwrap();
+    let stale_ref = pre_delete_legacy_refs.join(hex::encode(Sha256::digest(stale_lock.to_string_lossy().as_bytes())));
+    std::fs::write(
+        &stale_ref,
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": stale_lock }).to_string(),
+    )
+    .unwrap();
+
+    // Also seed a third-spelling fallback `.refs` pointing to a missing lockfile.
+    let missing_lock = proj_stale.path().join(".mare/missing-lock.json");
+    let third_hex = hex::encode(Sha256::digest(b"legacy/third/spelling/CleanRepo"));
+    let fallback_refs = mare_shared::paths::packages_dir().join(".locks").join(format!("{third_hex}.refs"));
+    std::fs::create_dir_all(&fallback_refs).unwrap();
+    let fallback_ref = fallback_refs.join("stale-missing");
+    std::fs::write(
+        &fallback_ref,
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": missing_lock }).to_string(),
+    )
+    .unwrap();
+
+    let cfg_empty = serde_json::json!({ "packages": [] });
+    let mut logs = Vec::new();
+    crate::ops::clean::remove_unused(&cfg_empty, false, &mut |l| logs.push(l)).unwrap();
+
+    assert!(!dir_on_disk.exists(), "unreferenced checkout must be deleted: {logs:?}");
+    assert!(!pre_delete_legacy_refs.exists(), "pre-delete legacy `.refs` must be removed even after dir removal");
+    assert!(!fallback_refs.exists(), "stale fallback legacy `.refs` must be pruned when checkout is deleted");
+}
+
+#[test]
+fn unregister_multi_package_lock_preserves_remaining_canonical_refs_and_prunes_legacy_a() {
+    use sha2::{Digest, Sha256};
+
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    let proj_other = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let url_a_third = "https://github.com/ORGa/repoA.git";
+    let url_a_query = "https://github.com/orga/repoa.git";
+    let url_b = "https://github.com/OrgB/RepoB.git";
+    let dir_a_third = crate::checkout_dir(url_a_third);
+    let dir_a_query = crate::checkout_dir(url_a_query);
+    let dir_b = crate::checkout_dir(url_b);
+    let lock = proj.path().join(".mare/mare-lock.json");
+    let other_lock = proj_other.path().join(".mare/mare-lock.json");
+
+    let mut lf = crate::LockFile::default();
+    lf.packages.insert(
+        "OrgA/RepoA".into(),
+        crate::LockEntry {
+            url: url_a_third.into(),
+            commit: "a".repeat(40),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    lf.packages.insert(
+        "OrgB/RepoB".into(),
+        crate::LockEntry {
+            url: url_b.into(),
+            commit: "b".repeat(40),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock, &lf).unwrap();
+
+    // Seed A with a third-spelling legacy `.refs` directory and register B canonically under `lock`.
+    let a_third_hex = hex::encode(Sha256::digest(dir_a_third.to_string_lossy().as_bytes()));
+    let lock_hex = hex::encode(Sha256::digest(lock.to_string_lossy().as_bytes()));
+    let legacy_a_refs = mare_shared::paths::packages_dir().join(".locks").join(format!("{a_third_hex}.refs"));
+    std::fs::create_dir_all(&legacy_a_refs).unwrap();
+    let legacy_a_file = legacy_a_refs.join(&lock_hex);
+    std::fs::write(
+        &legacy_a_file,
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": lock }).to_string(),
+    )
+    .unwrap();
+
+    crate::lock::register_checkout_reference(&dir_b, &lock).unwrap();
+    let canon_b_refs = crate::lock::checkout_lock_path(&dir_b).with_extension("refs");
+    assert!(canon_b_refs.is_dir());
+
+    // Drop A from the shared lockfile while keeping B, then unregister A.
+    lf.packages.remove("OrgA/RepoA");
+    crate::lock::write_lock(&lock, &lf).unwrap();
+    crate::lock::unregister_checkout_reference_if_unused(&dir_a_query, &lock).unwrap();
+
+    assert!(!legacy_a_file.exists(), "dropped A's legacy `.refs` file must be removed");
+    assert!(!legacy_a_refs.exists(), "empty dropped A legacy `.refs` dir must be pruned");
+    assert!(canon_b_refs.is_dir(), "remaining active package B's canonical `.refs` dir must remain intact");
+    assert_eq!(
+        crate::lock::other_scope_reference(&dir_b, &other_lock, None, false).unwrap().as_deref(),
+        Some(lock.as_path()),
+        "B must remain discoverable via its canonical `.refs` entry"
+    );
+}
+
+#[test]
+fn concurrent_in_flight_checkout_registration_preserved_by_fallback_scan_and_cleanup() {
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_b_in_flight = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let dir_a = crate::checkout_dir("https://github.com/org/repo-a.git");
+    let dir_b = crate::checkout_dir("https://github.com/org/repo-b.git");
+    let own_lock = proj_a.path().join(".mare/mare-lock.json");
+    let lock_in_flight = proj_b_in_flight.path().join(".mare/mare-lock.json");
+    crate::lock::write_lock(&own_lock, &crate::LockFile::default()).unwrap();
+
+    // Simulate another worker holding checkout_lock(&dir_b) between register_checkout_reference
+    // and writing `lock_in_flight` to disk (so `lock_in_flight` is still `NotFound`).
+    let b_lock_guard = crate::lock::checkout_lock(&dir_b).unwrap();
+    crate::lock::register_checkout_reference(&dir_b, &lock_in_flight).unwrap();
+    assert!(!lock_in_flight.exists());
+    let canon_b_refs = crate::lock::checkout_lock_path(&dir_b).with_extension("refs");
+    let count_refs = || std::fs::read_dir(&canon_b_refs).map(|it| it.count()).unwrap_or(0);
+    assert_eq!(count_refs(), 1);
+
+    // Fallback scan & cleanups for checkout A must not delete the in-flight `.refs` entry for B.
+    assert!(crate::lock::other_scope_reference(&dir_a, &own_lock, None, true).unwrap().is_none());
+    assert_eq!(count_refs(), 1, "read-only fallback scan must preserve in-flight `.refs`");
+
+    crate::lock::unregister_checkout_reference_if_unused(&dir_a, &own_lock).unwrap();
+    assert_eq!(count_refs(), 1, "unregister fallback must skip locked `.refs` dir");
+
+    crate::lock::remove_all_checkout_references_with(&dir_a, &[]);
+    assert_eq!(count_refs(), 1, "remove_all fallback must skip locked `.refs` dir");
+
+    // Once the writer commits `lock_in_flight` and drops `checkout_lock(&dir_b)`, B's canonical
+    // `.refs` still survives unlocked cleanups of A because it references active package B.
+    let mut lf_b = crate::LockFile::default();
+    lf_b.packages.insert(
+        "org/repo-b".into(),
+        crate::LockEntry {
+            url: "https://github.com/org/repo-b.git".into(),
+            commit: "5".repeat(40),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&lock_in_flight, &lf_b).unwrap();
+    drop(b_lock_guard);
+
+    crate::lock::unregister_checkout_reference_if_unused(&dir_a, &own_lock).unwrap();
+    crate::lock::remove_all_checkout_references_with(&dir_a, &[]);
+    assert_eq!(count_refs(), 1, "committed canonical `.refs` for active B must survive cleanup of A");
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_uses_pre_delete_refs_snapshot_when_symlinked_mare_home_hides_deleted_canon_alias() {
+    use sha2::{Digest, Sha256};
+
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let real_home = tempfile::tempdir().unwrap();
+    let alias_root = tempfile::tempdir().unwrap();
+    let alias_home = alias_root.path().join("mare-home");
+    std::os::unix::fs::symlink(real_home.path(), &alias_home).unwrap();
+    let proj_clean = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", &alias_home) };
+    let _ci_guard = crate::lock::set_case_insensitive_for_test(true);
+
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    let seed = remote.path().join("LegacyPreDeleteRepo");
+    let bare = remote.path().join("LegacyPreDeleteRepo.git");
+    std::fs::create_dir_all(seed.join("plugins")).unwrap();
+    std::fs::write(seed.join("plugins/p.lua"), "return {}\n").unwrap();
+    git(&seed, &["init", "-b", "main"]);
+    git(&seed, &["add", "."]);
+    git(&seed, &["commit", "-m", "init"]);
+    git(remote.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    git(&seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&seed, &["push", "-u", "origin", "main"]);
+
+    let url = "https://example.com/LegacyOrg/LegacyPreDeleteRepo.git";
+    let dir_on_disk = crate::checkout_dir(url);
+    std::fs::create_dir_all(dir_on_disk.parent().unwrap()).unwrap();
+    git(remote.path(), &["clone", bare.to_str().unwrap(), dir_on_disk.to_str().unwrap()]);
+    assert!(dir_on_disk.exists());
+
+    // Own lockfile actively holds an unrelated package `other/pkg`, so both `other_scope_reference`
+    // (same `own_key`) and post-delete fallback cleanup (`other/pkg` still active) skip this entry.
+    let other_url = "https://example.com/other/pkg.git";
+    let own_lock = proj_clean.path().join(".mare/mare-lock.json");
+    let mut lf = crate::LockFile::default();
+    lf.packages.insert(
+        "other/pkg".into(),
+        crate::LockEntry {
+            url: other_url.into(),
+            commit: "6".repeat(40),
+            rev: Some("main".into()),
+            branch: Some("main".into()),
+            hash: None,
+        },
+    );
+    crate::lock::write_lock(&own_lock, &lf).unwrap();
+
+    // Seed `sha256(dunce::canonicalize(&dir_on_disk)).refs/<own_lock>` (mixed-case path under `real_home`).
+    let canon_p = dunce::canonicalize(&dir_on_disk).unwrap();
+    let canon_hex = hex::encode(Sha256::digest(canon_p.to_string_lossy().as_bytes()));
+    let canon_refs = mare_shared::paths::packages_dir().join(".locks").join(format!("{canon_hex}.refs"));
+    assert_ne!(canon_refs, crate::lock::checkout_lock_path(&dir_on_disk).with_extension("refs"));
+    assert!(
+        crate::lock::checkout_reference_dirs(&dir_on_disk).contains(&canon_refs),
+        "while checkout exists, pre-delete snapshot captures mixed-case canonical path"
+    );
+
+    let own_hex =
+        hex::encode(Sha256::digest(crate::lock::lockfile_identity_key(&own_lock).to_string_lossy().as_bytes()));
+    std::fs::create_dir_all(&canon_refs).unwrap();
+    std::fs::write(
+        canon_refs.join(own_hex),
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": own_lock }).to_string(),
+    )
+    .unwrap();
+
+    let cfg_clean = serde_json::json!({
+        "__plugin_project_dir": proj_clean.path().join(".mare").to_string_lossy().to_string(),
+        "packages": [
+            { "name": "other/pkg", "url": other_url, "project_lock": true }
+        ],
+    });
+    crate::ops::clean::remove_unused(&cfg_clean, false, &mut |_| ()).unwrap();
+
+    assert!(!dir_on_disk.exists(), "unreferenced checkout must be deleted");
+    assert!(
+        !crate::lock::checkout_reference_dirs(&dir_on_disk).contains(&canon_refs),
+        "after deletion, canonicalized symlink alias is no longer discoverable without pre-delete snapshot"
+    );
+    assert!(!canon_refs.exists(), "pre_delete_refs snapshot must remove `canon_refs` cleanly");
+    assert!(crate::lock::read_lock_at(&own_lock).unwrap().packages.contains_key("other/pkg"));
+}
+
+#[test]
+fn fallback_cleanup_does_not_reuse_stale_lock_cache_across_checkout_locks() {
+    use sha2::{Digest, Sha256};
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            *crate::lock::BEFORE_FALLBACK_REF_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let _reset = HookReset;
+    let _g = TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let proj_a = tempfile::tempdir().unwrap();
+    let proj_l = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("MARE_HOME", home.path()) };
+
+    let dir_a = crate::checkout_dir("https://github.com/org/repo-a.git");
+    let url_b = "https://github.com/org/repo-b.git";
+    let dir_b = crate::checkout_dir(url_b);
+    let own_lock = proj_a.path().join(".mare/mare-lock.json");
+    let lock_l = proj_l.path().join(".mare/mare-lock.json");
+    crate::lock::write_lock(&own_lock, &crate::LockFile::default()).unwrap();
+    crate::lock::write_lock(&lock_l, &crate::LockFile::default()).unwrap();
+
+    let make_lf_b = || {
+        let mut lf = crate::LockFile::default();
+        lf.packages.insert(
+            "org/repo-b".into(),
+            crate::LockEntry {
+                url: url_b.into(),
+                commit: "7".repeat(40),
+                rev: Some("main".into()),
+                branch: Some("main".into()),
+                hash: None,
+            },
+        );
+        lf
+    };
+
+    let locks_dir = mare_shared::paths::packages_dir().join(".locks");
+    let canon_b_refs = crate::lock::checkout_lock_path(&dir_b).with_extension("refs");
+    let x_refs = locks_dir.join("0000stale-x.refs");
+    assert!(x_refs < canon_b_refs, "sorted fallback scan must visit X before B");
+    let l_hex = hex::encode(Sha256::digest(lock_l.to_string_lossy().as_bytes()));
+    let seed_x = || {
+        std::fs::create_dir_all(&x_refs).unwrap();
+        std::fs::write(
+            x_refs.join(&l_hex),
+            serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": lock_l }).to_string(),
+        )
+        .unwrap();
+    };
+    let count_b_refs = || std::fs::read_dir(&canon_b_refs).map(|it| it.count()).unwrap_or(0);
+
+    // Part 1: `remove_all_checkout_references_with` scans X (caching empty `lock_l`), then B
+    // finishes committing `lf_b` and releases its lock before A acquires `canon_b_refs`'s lock.
+    seed_x();
+    let mut b_guard = Some(crate::lock::checkout_lock(&dir_b).unwrap());
+    crate::lock::register_checkout_reference(&dir_b, &lock_l).unwrap();
+    let target_b_refs = canon_b_refs.clone();
+    let target_lock_l = lock_l.clone();
+    let commit_b = make_lf_b();
+    *crate::lock::BEFORE_FALLBACK_REF_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |other| {
+        if other == target_b_refs
+            && let Some(guard) = b_guard.take()
+        {
+            crate::lock::write_lock(&target_lock_l, &commit_b).unwrap();
+            drop(guard);
+        }
+    }));
+
+    crate::lock::remove_all_checkout_references_with(&dir_a, &[]);
+    assert!(!x_refs.exists(), "stale directory X must be scanned and pruned first");
+    assert!(canon_b_refs.is_dir(), "B canonical `.refs` must remain after fresh lock read");
+    assert_eq!(count_b_refs(), 1, "B's committed `.refs` entry must survive");
+
+    // Part 2: `unregister_checkout_reference_if_unused` must similarly discard any cached empty
+    // `lock_l` from X before evaluating `canon_b_refs` under B's checkout lock.
+    *crate::lock::BEFORE_FALLBACK_REF_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    crate::lock::write_lock(&lock_l, &crate::LockFile::default()).unwrap();
+    seed_x();
+    let own_hex =
+        hex::encode(Sha256::digest(crate::lock::lockfile_identity_key(&own_lock).to_string_lossy().as_bytes()));
+    std::fs::write(
+        x_refs.join(&own_hex),
+        serde_json::json!({ "version": crate::lock::CHECKOUT_REFERENCE_VERSION, "lockfile": own_lock }).to_string(),
+    )
+    .unwrap();
+    let mut b_guard2 = Some(crate::lock::checkout_lock(&dir_b).unwrap());
+    crate::lock::register_checkout_reference(&dir_b, &own_lock).unwrap();
+    crate::lock::register_checkout_reference(&dir_b, &lock_l).unwrap();
+    assert_eq!(count_b_refs(), 2);
+
+    let target_b_refs2 = canon_b_refs.clone();
+    let target_lock_l2 = lock_l.clone();
+    let commit_b2 = make_lf_b();
+    *crate::lock::BEFORE_FALLBACK_REF_LOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move |other| {
+        if other == target_b_refs2
+            && let Some(guard) = b_guard2.take()
+        {
+            crate::lock::write_lock(&target_lock_l2, &commit_b2).unwrap();
+            drop(guard);
+        }
+    }));
+
+    crate::lock::unregister_checkout_reference_if_unused(&dir_a, &own_lock).unwrap();
+    assert!(!x_refs.join(&own_hex).exists(), "X must be scanned and `own_lock` pruned before B");
+    assert!(x_refs.join(&l_hex).exists(), "unrelated `lock_l` entry in X stays untouched");
+    assert_eq!(count_b_refs(), 2, "canonical B `.refs` dir must not be mutated during A unregister");
+}
