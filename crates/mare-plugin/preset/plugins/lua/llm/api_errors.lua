@@ -105,10 +105,12 @@ return function(D)
 	function llm.http_error(_, _, label, resp, opts)
 		opts = opts or {}
 		-- a failed body read (reset, idle) raises a retryable `transport:` error
-		local text = with_response(resp, function()
-			return resp:text()
+		local text, truncated = with_response(resp, function()
+			return resp:text(MAX_RAW_BODY_BYTES)
 		end)
-		local j = mare.json.decode(text)
+		-- A prefix can itself be valid JSON while the unread suffix changes its meaning.
+		-- Classify incomplete bodies by HTTP status, never by a partial provider payload.
+		local j = not truncated and mare.json.decode(text) or nil
 		local api = {}
 		if type(j) == "table" then
 			if type(j.error) == "table" then

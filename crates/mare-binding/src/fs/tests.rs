@@ -366,16 +366,17 @@ fn read_window_rejects_fifo_and_enforces_max_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("f.txt");
     std::fs::write(&f, b"alpha\nbeta\ngamma\n").unwrap();
-    let (lines, total, size, _) = super::read::read_window(&f, 2, 1, Some(32), "f.txt").unwrap();
-    assert_eq!(lines, vec!["beta"]);
-    assert_eq!(total, 3);
-    assert_eq!(size, 17);
-    let too_big = super::read::read_window(&f, 1, 10, Some(10), "f.txt").unwrap_err().to_string();
+    let caps = |file| super::read::WindowLimits { file, ..Default::default() };
+    let window = super::read::read_window(&f, 2, 1, caps(Some(32)), "f.txt").unwrap();
+    assert_eq!(window.lines, vec!["beta"]);
+    assert_eq!(window.total, 3);
+    assert_eq!(window.size, 17);
+    let too_big = super::read::read_window(&f, 1, 10, caps(Some(10)), "f.txt").unwrap_err().to_string();
     assert!(too_big.contains("(too_large)"), "{too_big}");
     let fifo = dir.path().join("pipe");
     let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    let fifo_err = super::read::read_window(&fifo, 1, 10, None, "pipe").unwrap_err().to_string();
+    let fifo_err = super::read::read_window(&fifo, 1, 10, caps(None), "pipe").unwrap_err().to_string();
     assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
 }
 

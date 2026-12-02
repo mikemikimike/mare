@@ -276,15 +276,52 @@ pub(crate) fn check_read_with_symlink(
     check_read_with_symlink_typed(policies, path, cwd).map_err(FsFailure::into_io_error)
 }
 
-/// Stream `path` line by line, keeping lines `offset..offset+limit` (1-based, without their line
-/// breaks — like `str::lines`), counting all lines and hashing the whole content.
+#[derive(Default)]
+pub(super) struct WindowLimits {
+    pub file: Option<u64>,
+    pub line: Option<usize>,
+    pub output: Option<usize>,
+}
+
+#[derive(Debug)]
+pub(super) struct ReadWindow {
+    pub lines: Vec<String>,
+    pub line_truncated: Vec<bool>,
+    pub truncated: bool,
+    pub total: usize,
+    pub size: u64,
+    pub hash: String,
+}
+
+/// Validate UTF-8 across chunk boundaries without retaining the rest of a long line.
+fn validate_window_chunk(pending: &mut Vec<u8>, mut bytes: &[u8]) -> Result<(), ()> {
+    while !pending.is_empty() && !bytes.is_empty() {
+        pending.push(bytes[0]);
+        bytes = &bytes[1..];
+        match std::str::from_utf8(pending) {
+            Ok(_) => pending.clear(),
+            Err(e) if e.error_len().is_some() => return Err(()),
+            Err(_) => {}
+        }
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error_len().is_some() => Err(()),
+        Err(e) => {
+            pending.extend_from_slice(&bytes[e.valid_up_to()..]);
+            Ok(())
+        }
+    }
+}
+
+/// Stream and validate every byte, retaining only bounded prefixes of selected lines.
 pub(super) fn read_window(
     path: &Path,
     offset: usize,
     limit: usize,
-    max_bytes: Option<u64>,
+    caps: WindowLimits,
     shown: &str,
-) -> FsResult<(Vec<String>, usize, u64, String)> {
+) -> FsResult<ReadWindow> {
     use sha2::{Digest, Sha256};
     use std::io::BufRead;
     let f = open_regular_nonblocking(path, shown)?;
@@ -292,7 +329,7 @@ pub(super) fn read_window(
     let too_large = |limit_bytes: u64, what: String| {
         FsFailure::too_large(format!("cannot read {shown}: {what} exceeds the {limit_bytes}-byte limit (too_large)"))
     };
-    if let Some(max) = max_bytes {
+    if let Some(max) = caps.file {
         let len = meta.len();
         if len > max {
             return Err(too_large(max, format!("{len} bytes")));
@@ -301,9 +338,20 @@ pub(super) fn read_window(
     let mut r = std::io::BufReader::with_capacity(64 * 1024, f);
     let (mut hasher, mut size, mut total) = (Sha256::new(), 0u64, 0usize);
     let mut lines = Vec::new();
+    let mut line_truncated = Vec::new();
+    let mut truncated = false;
+    let mut output_bytes = 0usize;
+    let mut pending_utf8 = Vec::new();
     let mut buf = Vec::new();
     loop {
         buf.clear();
+        let selected = total + 1 >= offset && total + 1 - offset < limit;
+        let remaining = caps.output.unwrap_or(usize::MAX).saturating_sub(output_bytes);
+        let separator = usize::from(!lines.is_empty());
+        let retain = selected && remaining >= separator && (remaining > 0 || lines.is_empty());
+        let keep = caps.line.unwrap_or(MAX_WINDOW_LINE_BYTES).min(remaining.saturating_sub(separator));
+        let mut line_bytes = 0usize;
+        let mut tail = 0u8;
         let mut saw_newline = false;
         loop {
             let chunk = r.fill_buf()?;
@@ -318,37 +366,58 @@ pub(super) fn read_window(
                 None => chunk.len(),
             };
             let new_size = size + take as u64;
-            if let Some(max) = max_bytes
+            if let Some(max) = caps.file
                 && new_size > max
             {
                 return Err(too_large(max, "the content".into()));
             }
-            if buf.len() + take > MAX_WINDOW_LINE_BYTES {
+            let content = &chunk[..take - usize::from(saw_newline)];
+            if let Some(&last) = content.last() {
+                tail = last;
+            }
+            line_bytes += content.len();
+            if caps.line.is_none() && line_bytes > MAX_WINDOW_LINE_BYTES {
                 return Err(FsFailure::too_large(format!(
                     "cannot read {shown}: line {} exceeds the {MAX_WINDOW_LINE_BYTES}-byte line limit (too_large)",
                     total + 1
                 )));
             }
-            buf.extend_from_slice(&chunk[..take]);
+            validate_window_chunk(&mut pending_utf8, &chunk[..take])
+                .map_err(|_| FsFailure::not_text(format!("cannot read {shown}: invalid UTF-8 text (not_text)")))?;
+            hasher.update(&chunk[..take]);
+            if retain {
+                let n = content.len().min(keep.saturating_add(1).saturating_sub(buf.len()));
+                buf.extend_from_slice(&content[..n]);
+            }
             r.consume(take);
             size = new_size;
             if saw_newline {
                 break;
             }
         }
-        if buf.is_empty() {
+        if line_bytes == 0 && !saw_newline {
             break;
         }
-        hasher.update(&buf);
         total += 1;
-        // a multi-byte UTF-8 character never contains a 0x0A byte, so lines validate on their own
-        let body = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        let body = body.strip_suffix(b"\r").unwrap_or(body);
-        let text = std::str::from_utf8(body)
-            .map_err(|_| FsFailure::not_text(format!("cannot read {shown}: invalid UTF-8 text (not_text)")))?;
-        if total >= offset && total - offset < limit {
-            lines.push(text.to_string());
+        let length = line_bytes.saturating_sub(usize::from(tail == b'\r'));
+        if selected {
+            if retain {
+                buf.truncate(length.min(keep));
+                // A cap may split a valid character; the full file is validated separately.
+                let valid = std::str::from_utf8(&buf).map_or_else(|e| e.valid_up_to(), str::len);
+                buf.truncate(valid);
+                output_bytes += separator + buf.len();
+                lines.push(String::from_utf8(buf.clone()).expect("validated UTF-8 prefix"));
+                line_truncated.push(caps.line.is_some_and(|cap| length > cap));
+                truncated |=
+                    length.min(caps.line.unwrap_or(MAX_WINDOW_LINE_BYTES)) > remaining.saturating_sub(separator);
+            } else {
+                truncated = true;
+            }
         }
     }
-    Ok((lines, total, size, hex::encode(hasher.finalize())))
+    if !pending_utf8.is_empty() {
+        return Err(FsFailure::not_text(format!("cannot read {shown}: invalid UTF-8 text (not_text)")));
+    }
+    Ok(ReadWindow { lines, line_truncated, truncated, total, size, hash: hex::encode(hasher.finalize()) })
 }

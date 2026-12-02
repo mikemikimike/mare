@@ -222,10 +222,15 @@ return function(D)
 				is_error = true,
 				error_code = result_codes().NOT_TEXT,
 			}
-			local sel, total
+			local sel, total, line_truncated
 			if (st.size or 0) >= cfg.read_stream_min_bytes then
 				-- large file: stream it, keep only the window
-				local w, werr, wkind = mare.fs.read_window(path, { offset = offset, limit = limit })
+				local w, werr, wkind = mare.fs.read_window(path, {
+					offset = offset,
+					limit = limit,
+					max_line_bytes = cfg.read_max_line_bytes,
+					max_output_bytes = MAX_BYTES,
+				})
 				if not w then
 					if wkind == "not_text" then
 						return not_text
@@ -233,7 +238,7 @@ return function(D)
 					error(werr, 0)
 				end
 				record(path, { kind = "present", size = w.size, mtime = st.mtime, hash = w.hash })
-				sel, total = w.lines, w.total
+				sel, total, line_truncated = w.lines, w.total, w.line_truncated
 			else
 				local data = assert(mare.fs.read(path, { max_bytes = cfg.read_stream_min_bytes }))
 				if not mare.text.is_utf8(data) then
@@ -246,7 +251,7 @@ return function(D)
 			local MAX_LINE_BYTES = cfg.read_max_line_bytes
 			for i = 1, #sel do
 				local line = sel[i]
-				if #line > MAX_LINE_BYTES then
+				if #line > MAX_LINE_BYTES or (line_truncated and line_truncated[i]) then
 					sel[i] = mare.text.cut(line, MAX_LINE_BYTES)
 						.. " ... [line truncated at "
 						.. MAX_LINE_BYTES
@@ -256,7 +261,7 @@ return function(D)
 			local body = table.concat(sel, "\n")
 			-- head truncation by bytes too
 			local cut, info = mare.text.truncate(body, { max_lines = limit, max_bytes = MAX_BYTES, keep = "head" })
-			local last = math.min(total, offset + limit - 1)
+			local last = math.min(total, offset + #sel - 1)
 			if info.truncated then
 				if info.shown_lines > 0 then
 					body = string.gsub(cut, "\n%[… %d+ lines omitted …%]$", "")

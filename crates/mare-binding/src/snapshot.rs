@@ -116,6 +116,7 @@ impl SnapshotJournal {
         j.turn = Some(id.clone());
         j.state.entry(id.clone()).or_default();
         append(&j.dir, &json!({ "turn": id }))?;
+        cap_records_after_append(j);
         Ok(true)
     }
 
@@ -131,6 +132,8 @@ impl SnapshotJournal {
         state.shell = true;
         if let Err(e) = append(&j.dir, &json!({ "turn": turn, "shell": true })) {
             tracing::warn!("snapshot journal: shell record not written: {e}");
+        } else {
+            cap_records_after_append(j);
         }
     }
 
@@ -184,6 +187,8 @@ impl SnapshotJournal {
         if let Err(e) = append(&j.dir, &rec) {
             // the write goes ahead; /rewind will report the file as having no snapshot
             tracing::warn!("snapshot journal: record for {} not written: {e}", path.display());
+        } else {
+            cap_records_after_append(j);
         }
         trim(j);
         Some((dir, turn))
@@ -237,6 +242,8 @@ impl SnapshotJournal {
         }
         if let Err(e) = append(&j.dir, &rec) {
             tracing::warn!("snapshot journal: record for {} not written: {e}", path.display());
+        } else {
+            cap_records_after_append(j);
         }
         trim(j);
     }
@@ -264,6 +271,12 @@ fn append(dir: &Path, rec: &J) -> std::io::Result<()> {
     let mut f = mare_shared::private::open(&mut options, &dir.join("index.jsonl"))?;
     f.write_all((rec.to_string() + "\n").as_bytes())?;
     f.sync_data()
+}
+
+fn cap_records_after_append(j: &mut Journal) {
+    let idx = read_index(&j.dir);
+    let order = turn_order(&idx);
+    cap_records(&j.dir, &idx, &order, &mut j.state);
 }
 
 /// Store `bytes` as a blob (atomic: temp → fsync → rename). Returns its hash and whether it
@@ -832,6 +845,25 @@ pub fn install(lua: &Lua, mare: &Table) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_only_turns_enforce_record_retention_without_blob_pressure() {
+        let lua = Lua::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("journal");
+        std::fs::create_dir(&dir).unwrap();
+        let index: String = (0..MAX_RECORDS).map(|i| format!("{{\"turn\":\"t{i}\"}}\n")).collect();
+        std::fs::write(dir.join("index.jsonl"), index).unwrap();
+        let mare = lua.create_table().unwrap();
+        install(&lua, &mare).unwrap();
+        lua.globals().set("mare", mare).unwrap();
+        setup(&handle(&lua), &dir, DEFAULT_CAP);
+        lua.load("assert(mare.snapshot.begin_turn('latest'))").exec().unwrap();
+        let records = read_index(&dir);
+        assert!(records.len() <= MAX_RECORDS / 2, "{} zero-blob records retained", records.len());
+        assert_eq!(records.last().unwrap()["turn"], "latest");
+        assert!(!dir.join("blobs").exists());
+    }
 
     fn setup(journal: &SnapshotJournal, dir: &Path, cap: u64) {
         journal.configure(Some(dir.to_path_buf()), cap);

@@ -8,7 +8,7 @@ use mare_shared::lua::{reg, rt_err};
 
 use super::dir::{WalkOpts, build_glob, walk};
 use super::error::{FsFailure, FsResult};
-use super::read::{MAX_SNIFF_BYTES, open_regular_nonblocking, read_window, sniff_kind};
+use super::read::{MAX_SNIFF_BYTES, WindowLimits, open_regular_nonblocking, read_window, sniff_kind};
 #[cfg(not(any(test, debug_assertions)))]
 use super::read::{read_capped_typed, read_file_capped_typed};
 use super::write::{Beneath, WriteOptions, anchored_mkdir_all, anchored_remove, anchored_rename, write_file_typed};
@@ -560,6 +560,8 @@ fn install_read_ops(lua: &Lua, t: &Table, cwd: &Path) -> mlua::Result<()> {
             let get = |k: &str| opts.as_ref().and_then(|o| o.get::<Option<usize>>(k).ok().flatten());
             let (offset, limit) = (get("offset").unwrap_or(1).max(1), get("limit").unwrap_or(usize::MAX));
             let max_bytes = opt::<u64>(opts.as_ref(), "max_bytes");
+            let max_line_bytes = opt::<usize>(opts.as_ref(), "max_line_bytes");
+            let max_output_bytes = opt::<usize>(opts.as_ref(), "max_output_bytes");
             let policy_cwd = policy_cwd_opt(opts.as_ref(), &c);
             let policies = policy_cwd.as_ref().ok().map(|cwd| super::read::resolve_policies(&lua, opts.as_ref(), cwd));
             let physical = match (&active, &policy_cwd, &policies) {
@@ -570,7 +572,7 @@ fn install_read_ops(lua: &Lua, t: &Table, cwd: &Path) -> mlua::Result<()> {
             };
             async move {
                 let _active = active?;
-                let max_bytes = max_bytes?;
+                let caps = WindowLimits { file: max_bytes?, line: max_line_bytes?, output: max_output_bytes? };
                 let policy_cwd = policy_cwd?;
                 let policies = policies.expect("policy_cwd succeeded")?;
                 let physical = match physical.expect("policy inputs succeeded")? {
@@ -580,17 +582,19 @@ fn install_read_ops(lua: &Lua, t: &Table, cwd: &Path) -> mlua::Result<()> {
                 let shown = p.clone();
                 let r = tokio::task::spawn_blocking(move || {
                     super::read::check_read_resolved(&policies, &path, &physical, &policy_cwd)?;
-                    read_window(&physical, offset, limit, max_bytes, &shown)
+                    read_window(&physical, offset, limit, caps, &shown)
                 })
                 .await
                 .map_err(rt_err)?;
                 match r {
-                    Ok((lines, total, size, hash)) => {
+                    Ok(window) => {
                         let t = lua.create_table()?;
-                        t.set("lines", lines)?;
-                        t.set("total", total)?;
-                        t.set("size", size)?;
-                        t.set("hash", hash)?;
+                        t.set("lines", window.lines)?;
+                        t.set("line_truncated", window.line_truncated)?;
+                        t.set("truncated", window.truncated)?;
+                        t.set("total", window.total)?;
+                        t.set("size", window.size)?;
+                        t.set("hash", window.hash)?;
                         Ok(MultiValue::from_vec(vec![Value::Table(t)]))
                     }
                     Err(failure) => fs_failure_tuple(&lua, &failure),

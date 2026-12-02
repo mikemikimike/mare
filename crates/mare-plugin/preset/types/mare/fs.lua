@@ -8,6 +8,8 @@
 ---@field total integer
 ---@field size integer
 ---@field hash string
+---@field line_truncated boolean[] Whether each retained line lost its suffix to max_line_bytes
+---@field truncated boolean Whether max_output_bytes omitted selected output
 
 ---@class mare.FsStat
 ---@field kind "file"|"dir"|"other"
@@ -55,7 +57,7 @@ function mare.fs.read(p, opts) end
 --- Active tool execution context policy refusals and malformed arguments raise a Lua error.
 ---@async
 ---@param p string
----@param opts? {offset?: integer, limit?: integer, max_bytes?: integer, policies?: any[], cwd?: string}
+---@param opts? {offset?: integer, limit?: integer, max_bytes?: integer, max_line_bytes?: integer, max_output_bytes?: integer, policies?: any[], cwd?: string}
 ---@return mare.FsReadWindow|nil window, string|nil err, mare.FsErrorKind|nil kind
 function mare.fs.read_window(p, opts) end
 --- Write `data` to `p`, returning `true` on success or `nil, err, kind` on failure.

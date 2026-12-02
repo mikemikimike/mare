@@ -172,16 +172,24 @@ async fn next_watched<S: Stream + Unpin>(
 }
 
 /// The whole remaining body, under the cancel token and the idle watchdog.
-async fn read_all(this: &Response) -> mlua::Result<Vec<u8>> {
+async fn read_all(this: &Response, limit: Option<usize>) -> mlua::Result<(Vec<u8>, bool)> {
     let mut g = this.body.lock().await;
     let mut out = Vec::new();
     if let Some(mut s) = g.take() {
         while let Some(c) = next_watched(this, &mut s, None, None).await? {
             let b = c.map_err(read_error)?;
+            if let Some(limit) = limit {
+                let keep = b.len().min(limit.saturating_sub(out.len()));
+                out.extend_from_slice(&b[..keep]);
+                if keep < b.len() {
+                    return Ok((out, true));
+                }
+                continue;
+            }
             out.extend_from_slice(&b);
         }
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 fn headers_table(lua: &Lua, h: &[(String, String)]) -> mlua::Result<Table> {
@@ -222,12 +230,12 @@ impl UserData for Response {
         });
         // text() -> whole remaining body. Same idle watchdog and `transport:` prefix as read(), so
         // a reset or a stalled error body (llm.http_error reads it) is retryable, not a hang.
-        reg::async_method(m, "mare.Response", "text", |lua, this, ()| async move {
-            let out = read_all(&this).await?;
-            lua.create_string(&out)
+        reg::async_method(m, "mare.Response", "text", |lua, this, limit: Option<usize>| async move {
+            let (out, truncated) = read_all(&this, limit).await?;
+            Ok((lua.create_string(&out)?, truncated))
         });
         reg::async_method(m, "mare.Response", "json", |lua, this, ()| async move {
-            let out = read_all(&this).await?;
+            let (out, _) = read_all(&this, None).await?;
             let v: serde_json::Value = serde_json::from_slice(&out).map_err(|e| {
                 rt_err(format!("{MALFORMED}invalid JSON body: {}", mare_shared::redact::redact_str(&e.to_string())))
             })?;
@@ -418,6 +426,29 @@ pub(super) async fn request(lua: Lua, opts: Table, authz: Option<crate::exec_ctx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_text_stops_at_the_reader_and_reports_truncation() {
+        let lua = Lua::new();
+        for (chunks, cap, expected, truncated) in [
+            (vec!["abc", "def", "never read"], 4, "abcd", true),
+            (vec!["abcd"], 4, "abcd", false),
+            (vec!["abc"], 4, "abc", false),
+            (vec!["abc"], 0, "", true),
+            (vec![], 0, "", false),
+        ] {
+            let response = mock_response(Some(chunks.into_iter().map(|s| Ok(Bytes::from(s))).collect()), false);
+            lua.globals().set("response", response).unwrap();
+            let actual: (String, bool) = lua.load(format!("return response:text({cap})")).eval_async().await.unwrap();
+            assert_eq!(actual, (expected.into(), truncated));
+            let remaining: String = lua.load("return response:text()").eval_async().await.unwrap();
+            assert!(remaining.is_empty(), "a capped body must release its unread stream");
+        }
+        lua.globals()
+            .set("response", mock_response(Some(vec![Ok(Bytes::from_static(b"unrestricted"))]), false))
+            .unwrap();
+        assert_eq!(lua.load("return response:text()").eval_async::<String>().await.unwrap(), "unrestricted");
+    }
 
     fn mock_response(chunks: Option<Vec<Result<bytes::Bytes, reqwest::Error>>>, cancelled: bool) -> Response {
         let close_token = CancellationToken::new();

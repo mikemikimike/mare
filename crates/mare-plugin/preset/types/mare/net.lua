@@ -11,8 +11,9 @@ local Response = {}
 ---@return string|nil
 function Response:read() end
 ---@async
----@return string
-function Response:text() end
+---@param max_bytes? integer Retain at most this many bytes, then release the unread body
+---@return string body, boolean truncated
+function Response:text(max_bytes) end
 ---@async
 ---@return any
 function Response:json() end

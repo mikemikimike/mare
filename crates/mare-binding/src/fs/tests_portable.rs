@@ -139,3 +139,66 @@ fn secondary_read_policy_checks_preserve_not_found_vs_denied() {
         super::read::check_read_resolved(&policies, &plain.join("child"), &plain.join("child"), &ws_canon).unwrap_err();
     assert_eq!(err_notdir.kind, super::FsErrorKind::IoFailed, "got {err_notdir:?}");
 }
+#[tokio::test]
+async fn read_window_bounds_retained_prefixes_but_hashes_and_validates_the_entire_file() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let body = format!("{}\r\n{}\n{}\n", "abcdef中".repeat(10_000), "x".repeat(100_000), "tail".repeat(40));
+    std::fs::write(dir.path().join("large.txt"), &body).unwrap();
+    let lua = mlua::Lua::new();
+    let mare = lua.create_table().unwrap();
+    crate::exec_ctx::install(&lua, &mare).unwrap();
+    super::install(&lua, &mare, dir.path().to_path_buf()).unwrap();
+    lua.globals().set("mare", mare).unwrap();
+    let window: mlua::Table = lua
+        .load(
+            r#"
+        return assert(mare.fs.read_window("large.txt", {
+            max_output_bytes = 64, max_line_bytes = 8,
+        }))
+    "#,
+        )
+        .eval_async()
+        .await
+        .unwrap();
+    let lines: Vec<String> = window.get("lines").unwrap();
+    assert_eq!(lines[0], "abcdef");
+    assert!(lines.iter().all(|line| line.len() <= 8));
+    assert!(lines.iter().map(String::len).sum::<usize>() + lines.len().saturating_sub(1) <= 64);
+    assert_eq!(window.get::<usize>("total").unwrap(), 3);
+    assert_eq!(window.get::<usize>("size").unwrap(), body.len());
+    assert_eq!(window.get::<String>("hash").unwrap(), hex::encode(Sha256::digest(body.as_bytes())));
+    assert_eq!(window.get::<Vec<bool>>("line_truncated").unwrap(), vec![true; 3]);
+
+    let (lines, total): (Vec<String>, usize) = lua
+        .load(
+            r#"
+        local w = assert(mare.fs.read_window("large.txt", { max_output_bytes = 8, offset = 2 }))
+        assert(w.truncated)
+        return w.lines, w.total
+    "#,
+        )
+        .eval_async()
+        .await
+        .unwrap();
+    assert_eq!(lines, vec!["xxxxxxxx"]);
+    assert_eq!(total, 3);
+    // Validation continues after the retained output and beyond the requested line window.
+    let mut invalid = body.into_bytes();
+    invalid.extend_from_slice(b"\xff\n");
+    std::fs::write(dir.path().join("invalid.txt"), invalid).unwrap();
+    let kind: String = lua
+        .load(
+            r#"
+        local w, _, kind = mare.fs.read_window("invalid.txt", {
+            limit = 1, max_output_bytes = 8, max_line_bytes = 8,
+        })
+        assert(w == nil)
+        return kind
+    "#,
+        )
+        .eval_async()
+        .await
+        .unwrap();
+    assert_eq!(kind, "not_text");
+}
